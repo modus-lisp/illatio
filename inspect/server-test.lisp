@@ -1,27 +1,32 @@
 ;;;; server-test.lisp — the HTTP face, without a model.
 ;;;
-;;;   sbcl --non-interactive --load inspect/server-test.lisp
+;;; Run by bin/test (system illatio/test), or in an image that has loaded illatio/test:
+;;; (illatio.server-test:run).
 ;;;
 ;;; Everything SERVE answers that does not need weights: /health, a request
 ;;; refused before it reaches the model (400s), another program's route
 ;;; (*ROUTES*, written against RESPOND / WRITE-UTF8 / SEND-EVENT as ex-nihilo's
 ;;; are), static files with index.html and FILE.gz, the 404, and a 500 from a
 ;;; route that fails.  The client is Python's http.client -- not ours -- so this
-;;; checks the bytes against an HTTP implementation illatio had no part in.
+;;; checks the bytes against an HTTP implementation illatio had no part in; where
+;;; there is no python3 the HTTP checks are skipped, said so.
 ;;; 127.0.0.1, an ephemeral port, closed at the end.
 
-(defvar cl-user::*system* "illatio/server")
-(load (merge-pathnames "load.lisp" (or *load-truename* *default-pathname-defaults*)))
-(in-package #:illatio)
+(defpackage #:illatio.server-test
+  (:use #:cl)
+  (:import-from #:illatio #:add-route #:respond #:hobj #:send-event #:write-utf8 #:jget #:serve)
+  (:export #:run))
+(in-package #:illatio.server-test)
 
 (defvar *failures* 0)
 (defvar *checks* 0)
+(defvar *static* nil "The directory SERVE's static files come from.")
 (defun check (ok what)
   (incf *checks*)
   (format t "~&  ~:[FAIL~;ok  ~] ~A~%" ok what)
   (unless ok (incf *failures*)))
 
-(defvar *static*
+(defun make-static ()
   (let ((d (merge-pathnames (format nil "illatio-server-test-~D/" (random 1000000 (make-random-state t)))
                             (uiop:ensure-directory-pathname (or (uiop:getenv "TMPDIR") "/tmp")))))
     (ensure-directories-exist d)
@@ -32,6 +37,22 @@
       (write-sequence (coerce #(31 139 8 0) '(vector (unsigned-byte 8))) o))
     d))
 
+(defun python3-p ()
+  (ignore-errors (zerop (nth-value 2 (uiop:run-program '("python3" "-c" "pass") :ignore-error-status t)))))
+
+(defun run ()
+  (setf *failures* 0 *checks* 0)
+  (format t "~&=== illatio server ===~%")
+  (unless (python3-p)
+    (format t "~&  skip the HTTP checks: no python3 to be the client~%")
+    (return-from run t))
+  (let ((*static* (make-static)))
+    (unwind-protect (run-1) (uiop:delete-directory-tree *static* :validate t :if-does-not-exist :ignore)))
+  (format t "~&~D checks, ~D failed~%" *checks* *failures*)
+  (when (plusp *failures*) (error "illatio server: ~D failures" *failures*))
+  t)
+
+(defun run-1 ()
 ;; another program's routes, the way ex-nihilo writes them: (stream body) -> the whole response
 (add-route "POST" '("/v1/echo") (lambda (s body) (respond s "200 OK" (hobj "got" body))))
 (add-route "GET" '("/v1/ticks")
@@ -101,7 +122,4 @@ print(json.dumps(out))
                                (cl-transport.sockets:tcp-connect "127.0.0.1" (cl-transport.http-server:server-port server)))
                               nil)
            (error () t))
-         "and nothing is listening after"))
-
-(format t "~&~D checks, ~D failed~%" *checks* *failures*)
-(uiop:quit (if (zerop *failures*) 0 1))
+         "and nothing is listening after")))

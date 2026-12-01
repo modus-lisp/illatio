@@ -1,6 +1,6 @@
 ;;;; gpt2-train-test.lisp — illatio's GPT-2 training against PyTorch's numbers.
 ;;;
-;;;   sbcl --dynamic-space-size 8192 --non-interactive --load inspect/gpt2-train-test.lisp
+;;;   $LISP --dynamic-space-size 8192 --non-interactive --load inspect/gpt2-train-test.lisp
 ;;;
 ;;; llm.c's test_gpt2.c, ported: its debug state (gpt2_124M_debug_state.bin,
 ;;; from train_gpt2.py) holds a batch, PyTorch's logits and loss for it, and

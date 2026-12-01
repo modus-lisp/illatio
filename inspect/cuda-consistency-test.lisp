@@ -7,7 +7,7 @@
 ;;;; each.  The GPU sums in its own orders, so the bar is the noise between
 ;;;; two orderings (vectors-test's floor), not equality.
 ;;;;
-;;;;   sbcl --dynamic-space-size 8192 --non-interactive --load inspect/cuda-consistency-test.lisp
+;;;;   $LISP --dynamic-space-size 8192 --non-interactive --load inspect/cuda-consistency-test.lisp
 ;;;;
 ;;;; ILLATIO_TEST_MODEL picks the model (default Qwen3-4B Q8_0),
 ;;;; ILLATIO_TEST_DEVICE the device.  Exits 0 if it passes, 1 if not, 2

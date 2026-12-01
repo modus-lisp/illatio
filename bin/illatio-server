@@ -1,12 +1,35 @@
-#!/usr/bin/env bash
-# bin/illatio-server — illatio's OpenAI-compatible server as a command of its
-# own, as llama-server is to llama-cli: bin/illatio's core and launcher, its
-# flags plus --host and --port.  `illatio-server --help` for them.
-set -euo pipefail
+":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
+;;;; bin/illatio-server — illatio's OpenAI-compatible server as a command of its own, as
+;;;; llama-server is to llama-cli: bin/illatio's flags plus --host and --port (src/cli.lisp).
+;;;; `bin/illatio-server --help'.
+;;;;
+;;;; The first line is for sh: it runs this file with $LISP (default sbcl).  To Lisp it is
+;;;; a string and a comment, so the file is also plain Lisp: LOAD it in a running image.
 
-SELF="$0"
-while [ -L "$SELF" ]; do
-  TARGET="$(readlink "$SELF")"
-  case "$TARGET" in /*) SELF="$TARGET" ;; *) SELF="$(dirname "$SELF")/$TARGET" ;; esac
-done
-exec "$(cd "$(dirname "$SELF")" && pwd -P)/illatio" --server-command "$@"
+(require :asdf)
+
+;;; The weights live in the Lisp heap, and --script can't ask for one: on SBCL, start
+;;; again with --dynamic-space-size ILLATIO_HEAP_MB (default 16384) unless this heap is
+;;; that big already.
+#+sbcl
+(let ((mb (or (ignore-errors (parse-integer (uiop:getenv "ILLATIO_HEAP_MB"))) 16384))
+      (args (uiop:command-line-arguments)))
+  (when (and (< (sb-ext:dynamic-space-size) (* mb 1024 1024))
+             (not (intersection args '("-h" "--help") :test #'string=)))
+    (uiop:quit (nth-value 2 (uiop:run-program
+                             (list* (or (uiop:getenv "LISP") "sbcl") "--dynamic-space-size" (princ-to-string mb)
+                                    "--script" (namestring *load-truename*) args)
+                             :input :interactive :output :interactive :error-output :interactive
+                             :ignore-error-status t)))))
+
+(let* ((repo (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*)))
+       (ql (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+  (unless (or (find-package "QL") (not (probe-file ql))) (load ql))
+  ;; the repo's parent: the workspace, or CI's checkout directory with the siblings
+  (asdf:initialize-source-registry
+   `(:source-registry (:tree ,(uiop:pathname-parent-directory-pathname repo))
+                      (:exclude "vendor" "deps" ".claude" ".git") :inherit-configuration)))
+(handler-bind ((warning #'muffle-warning))
+  (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "illatio/cli")))
+
+(uiop:quit (uiop:symbol-call '#:illatio.cli '#:server-main (uiop:command-line-arguments)))

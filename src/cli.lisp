@@ -1,4 +1,4 @@
-;;;; bin/illatio.lisp — the command line.
+;;;; src/cli.lisp — the commands: bin/illatio and bin/illatio-server.
 ;;;
 ;;;   illatio [FLAGS] "text"     continue TEXT (no chat template), streamed
 ;;;   illatio [FLAGS] --chat     talk to it; one line is one user turn
@@ -7,33 +7,52 @@
 ;;;
 ;;;   illatio-server [FLAGS] [--host HOST] [--port PORT]
 ;;;                              the server as a command of its own (llama-server's
-;;;                              way): bin/illatio-server, the same core
+;;;                              way): bin/illatio-server
 ;;;
-;;; Modes are flags; a bare word is always text.  bin/illatio is the
-;;; launcher (it keeps a core image so startup is instant).
+;;; Modes are flags; a bare word is always text.
+;;;
+;;; MAIN and SERVER-MAIN take the argument list and RETURN an exit code; they never
+;;; quit.  bin/illatio and bin/illatio-server quit with what they return, and the tests
+;;; call them in the image -- which is also how a Lisp machine with no shell runs them:
+;;; (illatio.cli:main '("--help")).  A bad argument is a USAGE-ERROR (exit 2, usage on
+;;; stderr); anything that goes wrong after that is a message and exit 1.
 
 (defpackage #:illatio.cli
   (:use #:cl #:illatio)
   (:import-from #:illatio #:make-engine #:serve #:chat-completion #:hobj #:jget
                 #:default-thread-count #:make-sampler)
-  (:export #:main))
+  (:export #:main #:server-main))
 
 (in-package #:illatio.cli)
 
-(defparameter +usage+
-  "illatio — language-model inference in pure Common Lisp
+(defparameter +environment+
+  "
+environment:
+  ILLATIO_MODEL    the GGUF when -m is not given
+  ILLATIO_HEAP_MB  the heap in MB on SBCL (default 16384): the weights live in it
+  LISP             the Lisp the command runs on (default: sbcl)
+")
 
-usage:
-  illatio [flags] \"text\"          continue the text, streamed (raw, no template)
-  illatio [flags] --chat [\"text\"] chat; each line you type is a user turn
-  illatio [flags] --serve [ADDR]  OpenAI-compatible server; ADDR is [HOST]:PORT
-                                  (default 127.0.0.1:9931; or --host, --port); as a
-                                  command of its own: bin/illatio-server
-  illatio [flags] --bench         llama-bench's tests, in its table: -p prompt
-                                  tokens, -n generated, -d context depth (each a
-                                  comma list), -r repetitions; e.g.
-                                    illatio --bench --gpu -m M -p 512 -n 128 -d 0,4096
-                                    llama-bench -ngl 99 -m M -p 512 -n 128 -d 0,4096
+(defparameter +usage+
+  "usage: illatio [flags] \"text\"
+       illatio [flags] --chat [\"text\"]
+       illatio [flags] --serve [ADDR]
+       illatio [flags] --bench
+
+Language-model inference in pure Common Lisp: continue a text, chat, serve
+OpenAI's chat API, or benchmark a model the way llama-bench does.
+
+modes:
+  \"text\"              continue the text, streamed (raw, no template)
+  --chat [\"text\"]     chat; each line you type is a user turn
+  --serve [ADDR]      OpenAI-compatible server; ADDR is [HOST]:PORT
+                      (default 127.0.0.1:9931; or --host, --port); as a
+                      command of its own: bin/illatio-server
+  --bench             llama-bench's tests, in its table: -p prompt
+                      tokens, -n generated, -d context depth (each a
+                      comma list), -r repetitions; e.g.
+                        illatio --bench --gpu -m M -p 512 -n 128 -d 0,4096
+                        llama-bench -ngl 99 -m M -p 512 -n 128 -d 0,4096
 
 flags:
   -m, --model PATH    GGUF file (default $ILLATIO_MODEL, then
@@ -64,10 +83,10 @@ flags:
 ")
 
 (defparameter +server-usage+
-  "illatio-server — illatio's OpenAI-compatible HTTP server
+  "usage: illatio-server [flags]
 
-usage:
-  illatio-server [flags]
+illatio's OpenAI-compatible HTTP server, as a command of its own (as
+llama-server is to llama-cli): it loads the model and answers
 
   POST /v1/chat/completions   (\"stream\": true for server-sent events)
   POST /v1/images/generations (with --images)
@@ -112,9 +131,23 @@ flags:
   -h, --help          this
 ")
 
+(define-condition usage-error (error)
+  ((message :initarg :message :reader message))
+  (:report (lambda (c s) (write-string (message c) s)))
+  (:documentation "A bad argument: MAIN prints it and the usage on stderr, and returns 2."))
+
+(define-condition run-failure (error)
+  ((message :initarg :message :reader message))
+  (:report (lambda (c s) (write-string (message c) s)))
+  (:documentation "A failure after the arguments were read: MAIN prints it and returns 1."))
+
 (defun die (fmt &rest args)
-  (format *error-output* "illatio: ~?~%" fmt args)
-  (uiop:quit 2))
+  "A bad argument."
+  (error 'usage-error :message (apply #'format nil fmt args)))
+
+(defun fail (fmt &rest args)
+  "Something that can't be done with good arguments: no model file, no GPU."
+  (error 'run-failure :message (apply #'format nil fmt args)))
 
 (defun parse-args (args)
   (let ((opts (list :predict 512 :ctx 8192)) (text '()))
@@ -135,8 +168,7 @@ flags:
                     (let ((v (val)))           ; --bench takes a list, as llama-bench does
                       (setf (getf opts :predict) (int v) (getf opts :predict-given) t
                             (getf opts :bench-n) (int-list v))))
-                   ((string= a "--temp") (setf (getf opts :temp) (let ((*read-default-float-format* 'single-float))
-                                                                    (coerce (read-from-string (val)) 'single-float))))
+                   ((string= a "--temp") (setf (getf opts :temp) (num (val))))
                    ((string= a "--seed") (setf (getf opts :seed) (int (val))))
                    ((member a '("-c" "--ctx") :test #'string=) (setf (getf opts :ctx) (int (val))))
                    ((member a '("-t" "--threads") :test #'string=) (setf (getf opts :threads) (int (val))))
@@ -178,7 +210,7 @@ flags:
                     (when (and args (find #\: (first args)) (not (eql 0 (search "-" (first args)))))
                       (setf (getf opts :addr) (pop args))))
                    ((and (> (length a) 1) (char= (char a 0) #\-) (not (string= a "--")))
-                    (die "unknown flag ~A (see --help)" a))
+                    (die "unknown flag ~A" a))
                    ((string= a "--") (setf text (append text args) args '()))
                    (t (setf text (append text (list a))))))))
     (values opts (format nil "~{~A~^ ~}" text))))
@@ -187,7 +219,7 @@ flags:
   (let ((p (or (getf opts :model) (uiop:getenv "ILLATIO_MODEL")
                (namestring (merge-pathnames "models/qwen2.5-0.5b-instruct-q8_0.gguf" (user-homedir-pathname))))))
     (unless (probe-file p)
-      (die "no model at ~A~%  pass -m PATH, or set ILLATIO_MODEL; the README says where to get one" p))
+      (fail "no model at ~A~%  pass -m PATH, or set ILLATIO_MODEL; the README says where to get one" p))
     p))
 
 (defun parse-addr (addr &optional host port)
@@ -211,11 +243,11 @@ flags:
           (illatio::load-vision-cuda (getf opts :mmproj)
                                      :device (or (getf opts :mmproj-device) (1- (illatio::cuda-device-count))))
           (die "--mmproj needs --gpu (the vision encoder runs on CUDA)"))
-      #-(and sbcl linux) (die "--mmproj needs CUDA (Linux)"))
+      #-(and sbcl linux) (fail "--mmproj needs CUDA (Linux)"))
     (let ((m (if (getf opts :gpu)
                  #+(and sbcl darwin) (illatio::load-model-gpu path)
                  #+(and sbcl linux) (illatio::load-model-cuda path :device (or (getf opts :device) 0))
-                 #-(or (and sbcl darwin) (and sbcl linux)) (die "--gpu needs Metal (macOS) or CUDA (Linux)")
+                 #-(or (and sbcl darwin) (and sbcl linux)) (fail "--gpu needs Metal (macOS) or CUDA (Linux)")
                  (load-model path :threads (or (getf opts :threads) (default-thread-count))))))
       (format *error-output* "illatio: ~A, ~D layers, ~:[~D threads~*~;~*~A~], ~,1Fs~%"
               (model-name m) (illatio::model-n-layer m)
@@ -232,11 +264,11 @@ flags:
               #-(or (and sbcl darwin) (and sbcl linux)) nil
               (/ (- (get-internal-real-time) t0) internal-time-units-per-second))
       (when (getf opts :steer)
-        (unless (probe-file (getf opts :steer)) (die "--steer: no file ~A" (getf opts :steer)))
+        (unless (probe-file (getf opts :steer)) (fail "--steer: no file ~A" (getf opts :steer)))
         (setf illatio::*steering*
               (handler-case (illatio::load-steering (getf opts :steer) m :ffn (getf opts :steer-ffn 1f0)
                                                                          :attn (getf opts :steer-attn 0f0))
-                (error (e) (die "--steer: ~A" e))))
+                (error (e) (fail "--steer: ~A" e))))
         (format *error-output* "illatio: steering by ~A (~D layers; ffn ~,2F, attention ~,2F)~%"
                 (file-namestring (getf opts :steer)) (illatio::steering-n-layer illatio::*steering*)
                 (illatio::steering-ffn illatio::*steering*) (illatio::steering-attn illatio::*steering*)))
@@ -290,11 +322,11 @@ flags:
    memory before the chat model sizes its device memory.  Its tenant."
   (let ((dir (getf opts :images)))
     (when dir
-      (unless (uiop:directory-exists-p dir) (die "--images: no directory ~A" dir))
+      (unless (uiop:directory-exists-p dir) (fail "--images: no directory ~A" dir))
       (when (and (getf opts :image-encoder) (not (probe-file (getf opts :image-encoder))))
-        (die "--image-encoder: no file ~A" (getf opts :image-encoder)))
+        (fail "--image-encoder: no file ~A" (getf opts :image-encoder)))
       (unless (asdf:find-system "ex-nihilo/server" nil)
-        (die "--images needs ex-nihilo, a checkout beside illatio's"))
+        (fail "--images needs ex-nihilo, a checkout beside illatio's"))
       (handler-bind ((warning #'muffle-warning))
         (asdf:load-system "ex-nihilo/server"))
       (let ((ed (getf opts :image-encoder-device 1)))
@@ -310,7 +342,7 @@ flags:
            (engine (apply #'make-engine m :n-ctx (getf opts :ctx)
                           (and (getf opts :predict-given) (list :max-tokens (getf opts :predict))))))
       (when (and (getf opts :static) (not (uiop:directory-exists-p (getf opts :static))))
-        (die "--path: no directory ~A" (getf opts :static)))
+        (fail "--path: no directory ~A" (getf opts :static)))
       (setf illatio::*reasoning-inline* (getf opts :reasoning-inline))
       (when images (uiop:symbol-call '#:ex-nihilo '#:attach-tenant images engine))
       (serve engine :host host :port port :static (getf opts :static))
@@ -325,7 +357,7 @@ flags:
 (defun prompt-lines (path what)
   (unless (and path (probe-file path)) (die "--steer-build needs ~A FILE" what))
   (or (remove-if (lambda (l) (zerop (length (string-trim " " l)))) (uiop:read-file-lines path))
-      (die "~A: no prompts" path)))
+      (fail "~A: no prompts" path)))
 
 (defun run-steer-build (opts)
   (let* ((targets (prompt-lines (getf opts :targets) "--targets"))
@@ -384,19 +416,45 @@ flags:
                       kind k (and (plusp d) d) mean sd)
               (force-output))))))))
 
+(defun reporting (name usage thunk)
+  "THUNK's exit code, or 2 for a bad argument (its message and USAGE on stderr), or 1
+   for any other error (its message, no backtrace)."
+  (handler-case (funcall thunk)
+    (usage-error (e)
+      (format *error-output* "~A: ~A~%~%" name e)
+      (write-string usage *error-output*)
+      2)
+    (error (e)
+      (format *error-output* "~&~A: ~A~%" name e)
+      1)))
+
+(defun usage-text (usage) (concatenate 'string usage +environment+))
+
+(defun server-main (args)
+  "bin/illatio-server: the server, its flags, its usage.  Returns the exit code; a
+   server that started runs until the process is stopped."
+  (let ((usage (usage-text +server-usage+)))
+    (reporting "illatio-server" usage
+               (lambda ()
+                 (multiple-value-bind (opts text) (parse-args args)
+                   (cond ((getf opts :help) (write-string usage) 0)
+                         ((plusp (length text)) (die "illatio-server takes no text (~A)" text))
+                         (t (run-serve opts) 0)))))))
+
 (defun main (args)
-  ;; bin/illatio-server: the server, its flags, its usage
+  "bin/illatio: ARGS are its command line.  Returns the exit code; never quits."
+  ;; the old launcher's way to the server, still taken
   (when (equal (first args) "--server-command")
-    (multiple-value-bind (opts text) (parse-args (rest args))
-      (cond ((getf opts :help) (write-string +server-usage+))
-            ((plusp (length text)) (die "illatio-server takes no text (~A); see --help" text))
-            (t (run-serve opts))))
-    (return-from main))
-  (multiple-value-bind (opts text) (parse-args args)
-    (cond ((getf opts :help) (write-string +usage+))
-          ((eq (getf opts :mode) :serve) (run-serve opts))
-          ((eq (getf opts :mode) :bench) (run-bench opts))
-          ((eq (getf opts :mode) :steer-build) (run-steer-build opts))
-          ((eq (getf opts :mode) :chat) (run-chat opts (and (plusp (length text)) text)))
-          ((plusp (length text)) (run-complete opts text))
-          (t (write-string +usage+) (uiop:quit 2)))))
+    (return-from main (server-main (rest args))))
+  (let ((usage (usage-text +usage+)))
+    (reporting "illatio" usage
+               (lambda ()
+                 (multiple-value-bind (opts text) (parse-args args)
+                   (cond ((getf opts :help) (write-string usage))
+                         ((eq (getf opts :mode) :serve) (run-serve opts))
+                         ((eq (getf opts :mode) :bench) (run-bench opts))
+                         ((eq (getf opts :mode) :steer-build) (run-steer-build opts))
+                         ((eq (getf opts :mode) :chat) (run-chat opts (and (plusp (length text)) text)))
+                         ((plusp (length text)) (run-complete opts text))
+                         (t (die "nothing to do: give a text, --chat, --serve or --bench")))
+                   0)))))

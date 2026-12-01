@@ -1,6 +1,6 @@
 ;;;; ds4f-tokenizer-test.lisp — DeepSeek V4 Flash's tokenizer against ds4's ids.
 ;;;
-;;;   sbcl --non-interactive --load inspect/ds4f-tokenizer-test.lisp
+;;;   $LISP --non-interactive --load inspect/ds4f-tokenizer-test.lisp
 ;;;
 ;;; vectors/ds4f-tokens.sexp (collect-ds4f-tokens.py) holds texts chosen to
 ;;; exercise the joyai-llm split -- digits, accents, CJK and kana, emoji,

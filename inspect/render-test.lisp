@@ -1,14 +1,13 @@
 ;;;; render-test.lisp — our chat template renders what llama.cpp renders.
 ;;;
-;;;   sbcl --dynamic-space-size 4096 --non-interactive --load inspect/render-test.lisp
+;;;   $LISP --dynamic-space-size 4096 --non-interactive --load inspect/render-test.lisp
 ;;;
 ;;; vectors/render/NAME.request.json is a chat-completions request;
 ;;; NAME.expected is llama-server's /apply-template output for it (Qwen2.5's
 ;;; template; vectors/render-qwen3/ the same for Qwen3's, render-qwen35/ for
 ;;; Qwen3.5's, whose tool calls are XML).  One
-;;; space is one token, so the bar is byte equality.  Also checks that tool
-;;; calls come back out of a reply, including the doubled-brace form small
-;;; models copy from Qwen's own template text.
+;;; space is one token, so the bar is byte equality.  Parsing tool calls back
+;;; out of a reply needs no model: inspect/offline-test.lisp, in bin/test.
 
 (load (merge-pathnames "load.lisp" (or *load-truename* *default-pathname-defaults*)))
 (in-package #:illatio)
@@ -56,45 +55,6 @@
       (check-renderings (%make-model :gguf (read-gguf q35) :name "qwen35" :arch "qwen35") "render-qwen35"
                         '("plain" "tools" "nothink"))
       (format t "~&  skip Qwen3.5 renderings: no model at ~A~%" q35)))
-
-;; Qwen3.5's XML calls, typed by the request's schemas
-(let ((tools (json-simple:parse "[{\"type\":\"function\",\"function\":{\"name\":\"Read\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"Edit\",\"parameters\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}}}]")))
-  (flet ((reply (text) (multiple-value-list (qwen35-parse-reply text nil tools))))
-    (destructuring-bind (content calls reasoning)
-        (reply (format nil "Reading it.~%~%<tool_call>~%<function=Read>~%<parameter=path>~%a.txt~%</parameter>~%<parameter=limit>~%20~%</parameter>~%</function>~%</tool_call>"))
-      (check (and (equal content "Reading it.") (null reasoning) (= 1 (length calls))
-                  (equal (jget (first calls) "function" "arguments") "{\"path\":\"a.txt\",\"limit\":20}"))
-             "an XML call is parsed, its integer typed by the schema"))
-    (destructuring-bind (content calls reasoning)
-        (reply (format nil "<tool_call>~%<function=Edit>~%<parameter=old>~%(defun f ()~%  1)~%</parameter>~%<parameter=all>~%true~%</parameter>~%</function>~%</tool_call>~%<tool_call>~%<function=Read>~%<parameter=path>~%b~%</function>"))
-      (declare (ignore reasoning))
-      (check (and (equal content "") (= 2 (length calls))
-                  (equal (jget (first calls) "function" "arguments") "{\"old\":\"(defun f ()\\n  1)\",\"all\":true}")
-                  (equal (jget (second calls) "function" "arguments") "{\"path\":\"b\"}"))
-             "two calls: a multi-line string kept, a boolean typed, an unclosed call still read"))
-    (destructuring-bind (content calls reasoning)
-        (reply (format nil "<tool_call>~%{\"name\": \"Read\", \"arguments\": {\"path\": \"z\"}}~%</tool_call>"))
-      (declare (ignore content reasoning))
-      (check (and (= 1 (length calls)) (equal (jget (first calls) "function" "arguments") "{\"path\":\"z\"}"))
-             "a Hermes JSON call inside Qwen3.5's tags is read too"))
-    (destructuring-bind (content calls reasoning)
-        (multiple-value-list (qwen35-parse-reply (format nil "weighing it~%</think>~%~%Just text.") t tools))
-      (check (and (equal content "Just text.") (null calls) (equal reasoning "weighing it"))
-             "reasoning before </think> is split out"))))
-
-(flet ((calls (text) (multiple-value-list (parse-tool-calls text))))
-  (destructuring-bind (content calls)
-      (calls (format nil "Sure.~%<tool_call>~%{\"name\": \"f\", \"arguments\": {\"a\": 1}}~%</tool_call>"))
-    (check (and (equal content "Sure.") (= 1 (length calls))
-                (equal (jget (first calls) "function" "name") "f")
-                (equal (jget (first calls) "function" "arguments") "{\"a\":1}"))
-           "a tool call is parsed out of the reply"))
-  (destructuring-bind (content calls)
-      (calls (format nil "<tool_call>~%{{\"name\": \"f\", \"arguments\": {}}}~%</tool_call>"))
-    (check (and (equal content "") (= 1 (length calls))) "the doubled-brace form parses"))
-  (destructuring-bind (content calls) (calls "<tool_call>not json</tool_call> after")
-    (check (and (null calls) (search "not json" content))
-           "a block that isn't JSON stays in the content")))
 
 (format t "~&~:[ok~;~:*~D failures~]~%" (and (plusp *failures*) *failures*))
 (uiop:quit (if (zerop *failures*) 0 1))

@@ -1,7 +1,7 @@
 ;;;; iquant-test.lisp — the DeepSeek V4 Flash expert kernels (src/iquant.lisp)
 ;;;; against ggml's own dequantizers.
 ;;;
-;;;   sbcl --non-interactive --load inspect/iquant-test.lisp
+;;;   $LISP --non-interactive --load inspect/iquant-test.lisp
 ;;;
 ;;; Rows of real IQ2_XXS and Q2_K expert tensors are dequantized by gguf-py
 ;;; (llama.cpp's Python package; $GGUF_PY, default ~/workspace/llama.cpp/

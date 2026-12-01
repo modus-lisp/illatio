@@ -68,7 +68,8 @@
      (:file "metal-ds4f" :if-feature (:and :sbcl :darwin)) ; it on the GPU: prefill, decode's experts
      (:file "metal-ds4f-decode" :if-feature (:and :sbcl :darwin)) ; a token's every layer on it
      (:file "metal-ds4f-prefill" :if-feature (:and :sbcl :darwin)) ; a prefill chunk's
-     (:file "ds4f-spec" :if-feature (:and :sbcl (:or :darwin :linux))))))) ; a few tokens a step, guessed from the context
+     (:file "ds4f-spec" :if-feature (:and :sbcl (:or :darwin :linux))))))  ; a few tokens a step, guessed from the context
+  :in-order-to ((test-op (test-op "illatio/test"))))
 
 (defsystem "illatio/train"
   :description "Training: GPT-2's forward, backward and AdamW in f32, ported
@@ -98,6 +99,23 @@
   :components ((:module "src" :components ((:file "server")))))
 
 (defsystem "illatio/cli"
-  :description "bin/illatio: complete, chat, or serve."
+  :description "bin/illatio and bin/illatio-server: complete, chat, serve, benchmark."
   :depends-on ("illatio/server")
-  :components ((:module "bin" :components ((:file "illatio")))))
+  :components ((:module "src" :components ((:file "cli")))))
+
+(defsystem "illatio/test"
+  :description "The offline checks, in seconds, with no weights, GPU or network: binary16,
+                the GGUF and safetensors readers, Q8_0 products, the BPE tokenizer, the
+                sampler, tool calls out of a reply, the HTTP server, and the commands'
+                arguments.  The checks against llama.cpp, ds4 and PyTorch need models
+                and are run by hand (inspect/*-test.lisp; see the README)."
+  :depends-on ("illatio/cli")
+  :components ((:module "inspect"
+                :serial t
+                :components ((:file "offline-test")    ; the engine's pieces, synthetic data
+                             (:file "server-test")     ; the HTTP face, without a model
+                             (:file "cli-test"))))     ; the commands' arguments, in the image
+  ;; Each RUN signals an error on a failure: test-op ignores what PERFORM returns.
+  :perform (test-op (o c) (uiop:symbol-call :illatio.offline-test :run)
+                          (uiop:symbol-call :illatio.server-test :run)
+                          (uiop:symbol-call :illatio.cli-test :run)))

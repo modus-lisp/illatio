@@ -1,6 +1,6 @@
 ;;;; ds4f-vectors-test.lisp — illatio's DeepSeek V4 Flash against ds4's numbers.
 ;;;
-;;;   sbcl --dynamic-space-size 4096 --non-interactive --load inspect/ds4f-vectors-test.lisp
+;;;   $LISP --dynamic-space-size 4096 --non-interactive --load inspect/ds4f-vectors-test.lisp
 ;;;
 ;;; As vectors-test.lisp, with ds4 as the reference (collect-ds4f-vectors.py:
 ;;; its token ids and greedy top logprobs, from its CPU path, the code ds4f

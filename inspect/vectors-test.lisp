@@ -1,6 +1,6 @@
 ;;;; vectors-test.lisp — illatio against llama.cpp's own numbers.
 ;;;
-;;;   sbcl --dynamic-space-size 4096 --non-interactive --load inspect/vectors-test.lisp
+;;;   $LISP --dynamic-space-size 4096 --non-interactive --load inspect/vectors-test.lisp
 ;;;
 ;;; The vectors (inspect/vectors/*.sexp, from collect-vectors.py) hold, per
 ;;; prompt, llama.cpp's token ids and, per greedy step, its top-10 logprobs.

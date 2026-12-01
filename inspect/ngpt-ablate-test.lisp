@@ -1,6 +1,6 @@
 ;;;; ngpt-ablate-test.lisp — ngpt-ablate.lisp's edits on a tiny random model.
 ;;;
-;;;   sbcl --dynamic-space-size 4096 --non-interactive --load inspect/ngpt-ablate-test.lisp
+;;;   $LISP --dynamic-space-size 4096 --non-interactive --load inspect/ngpt-ablate-test.lisp
 ;;;
 ;;; Every weight random (as in nanogpt-gradcheck.lisp), in f32.  Checks:
 ;;; edits are undone exactly; every head off is the attention off; a

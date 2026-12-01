@@ -1,0 +1,70 @@
+name: gates
+on: [push, pull_request]
+
+# ONE PLATFORM, the offline suite only.  illatio has Metal (macOS), CUDA (Linux) and
+# NEON/AVX2 paths, but the gate checks what runs anywhere without weights or a GPU:
+# bin/test.  The checks against llama.cpp, ds4 and PyTorch need models; they are run by
+# hand (README, "Testing").
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    # A hang is a failure, not a 6-hour run.
+    timeout-minutes: 15
+    # The Lisp every step and every bin/ command runs on.
+    env:
+      LISP: sbcl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: illatio
+          submodules: recursive
+
+      # illatio is one repo in a workspace of them, and the suite looks for siblings
+      # beside it.  The list is the TRANSITIVE set — when it goes stale the failure is
+      # "Component X not found", which reads like a broken build rather than a missing
+      # line here.
+      - name: Sibling checkouts
+        run: |
+          for repo in bobbin brotli-pure cl-transport cram gesso json-simple natrium pigment reel scribe seal stencil webp-pure; do
+            git clone --depth 1 -q https://github.com/modus-lisp/$repo.git "$repo"
+          done
+
+      # Ubuntu's SBCL.  src/avx2.lisp needs sb-simd's SAP loads (SBCL 2.6.8 and later);
+      # on an older SBCL illatio.asd leaves it out, and nothing in the suite calls it.
+      - name: Install SBCL
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sbcl && $LISP --version
+
+      # QUICKLISP, for the third-party libraries this repo depends on.  On a developer's
+      # machine ~/.sbclrc has already loaded quicklisp before any gate runs, so these
+      # arrive without anybody asking -- which is exactly why the suite passed
+      # everywhere except here.  A runner has no such file.
+      #
+      # The list is every non-sibling, non-contrib dependency in the .asd files.  When
+      # it goes stale the failure is "Component X not found", one library at a time.
+      - name: Quicklisp dependencies
+        run: |
+          # RETRIED, because this is the one step that reaches the network and a
+          # transient failure here is indistinguishable from a broken repository.
+          # loom went red on "Connection reset by peer" mid-install and was diagnosed
+          # as having a non-hermetic test suite; it did not, and its suite never ran.
+          # A badge that goes red on somebody else's CDN teaches people to ignore it.
+          for attempt in 1 2 3; do
+            rm -rf ~/quicklisp
+            curl -sSLo /tmp/quicklisp.lisp https://beta.quicklisp.org/quicklisp.lisp || { sleep 5; continue; }
+            $LISP --non-interactive --load /tmp/quicklisp.lisp \
+                 --eval '(quicklisp-quickstart:install :path "~/quicklisp/")' \
+                 --eval '(ql-util:without-prompting (ql:add-to-init-file))' && break
+            echo "quicklisp install attempt $attempt failed; retrying"
+            sleep 10
+          done
+          $LISP --non-interactive --eval '(ql:quickload (list :bordeaux-threads :chipz :com.inuoe.jzon :salza2))'
+      - name: Tests
+        working-directory: illatio
+        run: bin/test
+
+      # The commands a person types, started the way they start them.
+      - name: Commands
+        working-directory: illatio
+        run: |
+          bin/illatio --help
+          bin/illatio-server --help

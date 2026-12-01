@@ -1,5 +1,5 @@
 ;;;; gen-unicode.lisp -- regenerate src/unicode-data.lisp (run from the repo root):
-;;;;   sbcl --script inspect/gen-unicode.lisp
+;;;;   $LISP --script inspect/gen-unicode.lisp
 ;; Generate src/unicode-data.lisp from SBCL's own tables: the code-point ranges
 ;; illatio's pre-tokenizer asks about (letters, numbers, whitespace).
 (defun ranges (pred)

@@ -1,0 +1,25 @@
+":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
+;;;; bin/test — illatio's offline tests, in seconds: binary16, the GGUF and safetensors
+;;;; readers, Q8_0 products, the tokenizer, sampling, tool calls, the HTTP server, and the
+;;;; commands' arguments.  No weights, GPU or network.  Exits 0 only if every check
+;;;; passed.  `bin/test --help'.
+
+(require :asdf)
+(when (intersection (uiop:command-line-arguments) '("-h" "--help") :test #'string=)
+  (format t "usage: bin/test~%~%Run illatio's offline test suite: synthetic tensors and files, no model~%~
+             weights, GPU or network.  The checks against llama.cpp, ds4 and PyTorch need~%~
+             models and are run by hand (see the README).~%~%~
+             environment:~%  LISP   the Lisp to run on (default: sbcl)~%")
+  (uiop:quit 0))
+
+(let* ((repo (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*)))
+       (ql (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+  (unless (or (find-package "QL") (not (probe-file ql))) (load ql))
+  (asdf:initialize-source-registry
+   `(:source-registry (:tree ,(uiop:pathname-parent-directory-pathname repo))
+                      (:exclude "vendor" "deps" ".claude" ".git") :inherit-configuration)))
+
+(uiop:quit (handler-case (progn (handler-bind ((warning #'muffle-warning))
+                                  (asdf:test-system "illatio"))
+                                (format t "~&illatio: every test passed~%") 0)
+             (error (e) (format t "~&illatio: FAILED: ~a~%" e) 1)))

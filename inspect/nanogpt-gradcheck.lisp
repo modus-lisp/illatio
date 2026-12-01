@@ -1,6 +1,6 @@
 ;;;; nanogpt-gradcheck.lisp — nanogpt.lisp's backward against finite differences.
 ;;;
-;;;   sbcl --dynamic-space-size 4096 --non-interactive --load inspect/nanogpt-gradcheck.lisp
+;;;   $LISP --dynamic-space-size 4096 --non-interactive --load inspect/nanogpt-gradcheck.lisp
 ;;;
 ;;; A tiny model (2 layers, 128 channels: 2 heads, a 256-token vocabulary,
 ;;; 160 positions: past one 64-row tile, not a multiple of it) with every

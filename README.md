@@ -271,8 +271,12 @@ curl -L -o ~/models/qwen3-4b-instruct-2507-q8_0.gguf \
 
 ## Use
 
-**Command line.** `bin/illatio` keeps an SBCL core image and rebuilds it
-when a source file changes.  Modes are flags, and a bare word is always text:
+**Command line.** `bin/illatio` is a Lisp file run on `$LISP` (default
+`sbcl`); it finds its sibling repos beside this checkout and loads the
+system, about a second and a half once compiled.  On SBCL it starts itself
+again with a heap of `ILLATIO_HEAP_MB` megabytes (default 16384), since the
+weights live in the Lisp heap.  `bin/illatio --help` lists every flag.  Modes
+are flags, and a bare word is always text:
 
 ```
 bin/illatio [-m PATH] [-n N] [--temp T] [--seed S] "text"   # continue raw text, streamed
@@ -282,7 +286,7 @@ bin/illatio --bench [-p 512] [-n 128] [-d 0,4096] [-r 3]     # llama-bench's tes
 ```
 
 The server is also a command of its own, as llama-server is to llama-cli
-(the same core and flags, plus `--host` and `--port`; `-n` is the
+(the same flags, plus `--host` and `--port`; `-n` is the
 `max_tokens` of a request that gives none, 2048 by default):
 
 ```
@@ -428,9 +432,24 @@ folds them straight into its stream state.
 ## Testing
 
 ```
-sbcl --dynamic-space-size 4096 --non-interactive --load inspect/vectors-test.lisp
-sbcl --dynamic-space-size 4096 --non-interactive --load inspect/consistency-test.lisp
-sbcl --non-interactive --load inspect/render-test.lisp
+bin/test
+```
+
+runs the offline checks, in a few seconds, with no model, GPU or network:
+binary16 against exact arithmetic, the GGUF and safetensors readers against
+files written from their specs, the Q8_0 product against the same sums in
+double, byte-level BPE and the pre-tokenizer, the sampler, tool calls parsed
+out of replies, the HTTP server (with Python's `http.client` as the client,
+skipped without `python3`), and the commands' `--help` and bad arguments.
+CI runs it on every push.
+
+The rest compare illatio with llama.cpp, ds4 and PyTorch, and need the
+models (and some a GPU), so they are run by hand:
+
+```
+$LISP --dynamic-space-size 4096 --non-interactive --load inspect/vectors-test.lisp
+$LISP --dynamic-space-size 4096 --non-interactive --load inspect/consistency-test.lisp
+$LISP --non-interactive --load inspect/render-test.lisp
 ```
 
 Each exits 0 if it passes and 2 if the model file is missing.  They test
@@ -456,8 +475,8 @@ Formats and tokenizers outside the Qwen2.5 default have their own (each
 exits 2 when its model is missing):
 
 ```
-sbcl --non-interactive --load inspect/metal-kquant-test.lisp
-sbcl --non-interactive --load inspect/spm-tokenizer-test.lisp
+$LISP --non-interactive --load inspect/metal-kquant-test.lisp
+$LISP --non-interactive --load inspect/spm-tokenizer-test.lisp
 ```
 
 - **metal-kquant-test**: the GPU's Q4_K, Q5_K, Q8_0, Q4_0, Q4_1 and F32
@@ -471,10 +490,10 @@ DeepSeek V4 Flash has its own, against ds4 (they need the GGUF,
 `$ILLATIO_DS4F`):
 
 ```
-sbcl --dynamic-space-size 40000 --non-interactive --load inspect/ds4f-vectors-test.lisp
-ILLATIO_DS4F_PREFILL=1 sbcl --dynamic-space-size 40000 --non-interactive --load inspect/ds4f-vectors-test.lisp
-sbcl --non-interactive --load inspect/ds4f-tokenizer-test.lisp
-sbcl --non-interactive --load inspect/iquant-test.lisp
+$LISP --dynamic-space-size 40000 --non-interactive --load inspect/ds4f-vectors-test.lisp
+ILLATIO_DS4F_PREFILL=1 $LISP --dynamic-space-size 40000 --non-interactive --load inspect/ds4f-vectors-test.lisp
+$LISP --non-interactive --load inspect/ds4f-tokenizer-test.lisp
+$LISP --non-interactive --load inspect/iquant-test.lisp
 ```
 
 - **ds4f-vectors-test** teacher-forces it through ds4's tokens and compares
@@ -498,7 +517,7 @@ inspect/collect-vectors.py http://localhost:18931 inspect/vectors/qwen2.5-0.5b-q
 
 ## Requirements
 
-SBCL 2.5, tested on macOS on Apple silicon (the NEON kernels need arm64
+SBCL 2.5 or later, tested on macOS on Apple silicon (the NEON kernels need arm64
 with FEAT_DotProd; without them the portable kernels run, which are plain
 Common Lisp).  The Metal paths need macOS on Apple silicon; DeepSeek V4 Flash
 wants a 48 GB machine and a fast SSD there.  The CUDA paths need an NVIDIA

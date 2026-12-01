@@ -1,6 +1,6 @@
 ;;;; consistency-test.lisp — illatio agrees with itself, bit for bit.
 ;;;
-;;;   sbcl --dynamic-space-size 4096 --non-interactive --load inspect/consistency-test.lisp
+;;;   $LISP --dynamic-space-size 4096 --non-interactive --load inspect/consistency-test.lisp
 ;;;
 ;;; vectors-test.lisp compares us with llama.cpp within the noise floor.
 ;;; These are the paths that must not differ at all, because nothing about

@@ -1,7 +1,7 @@
 ;;;; spm-tokenizer-test.lisp — llama's SentencePiece BPE (tokenizer.ggml.model
 ;;;; = llama) tokenizes as llama.cpp does.
 ;;;
-;;;   sbcl --non-interactive --load inspect/spm-tokenizer-test.lisp
+;;;   $LISP --non-interactive --load inspect/spm-tokenizer-test.lisp
 ;;;
 ;;; vectors/spm-nanbeige.sexp is llama-tokenize's output (--ids --no-bos) for
 ;;; each text, on Nanbeige4.1-3B: specials, the space put in front of a

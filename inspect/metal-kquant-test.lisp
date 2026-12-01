@@ -2,7 +2,7 @@
 ;;;; mixed formats (Q4_K, Q5_K, Q8_0, Q4_0, Q4_1, and F32 for qwen35's small matrices)
 ;;;; against a CPU dequantization written from ggml's dequantize_row_*.
 ;;;
-;;;   sbcl --non-interactive --load inspect/metal-kquant-test.lisp
+;;;   $LISP --non-interactive --load inspect/metal-kquant-test.lisp
 ;;;
 ;;; Real tensors from the files' first layers, random X; one token (the
 ;;; matrix-vector kernels, X in floats: ~1e-7) and 5 and 70 (the tiled
