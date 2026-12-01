@@ -1,5 +1,17 @@
 ;;;; illatio.asd
 
+;;; src/avx2.lisp loads its weights through sb-simd's SAP loads (U8.32-SAP-REF ...),
+;;; which SBCL has from 2.6.8 on.  On an older SBCL it is left out: nothing calls it
+;;; unless *DS4F-CPU-EXPERTS* puts DeepSeek's routed experts on the CPUs, beside CUDA
+;;; (off by default; D4-MAKE-CPU says so when they are asked for and it is missing).
+;;; The feature says this SBCL can compile it, not that the CPU runs AVX2: loading it
+;;; executes no AVX2 instruction, so a runner without AVX2 loads illatio all the same.
+#+(and sbcl x86-64)
+(when (and (ignore-errors (require :sb-simd) t)
+           (find-package "SB-SIMD-AVX2")
+           (eq :external (nth-value 1 (find-symbol "U8.32-SAP-REF" "SB-SIMD-AVX2"))))
+  (pushnew :illatio-avx2 *features*))
+
 (defsystem "illatio"
   :description "Language-model inference in pure Common Lisp: GGUF weights,
                 quantized CPU and Metal kernels, BPE tokenizer, sampler,
@@ -45,7 +57,7 @@
      (:file "ds4f-hotlist") ; its most used experts (ds4's profile)
      (:file "ds41f-hotlist") ; V4.1's (illatio's own profile)
      (:file "glm53-hotlist") ; GLM-5.3's (illatio's own profile)
-     (:file "avx2" :if-feature (:and :sbcl :x86-64)) ; its experts' row dots as AVX2
+     (:file "avx2" :if-feature :illatio-avx2) ; its experts' row dots as AVX2
      (:file "cuda-ds4f" :if-feature (:and :sbcl :linux)) ; its decode on an NVIDIA GPU, experts in host memory
      (:file "cuda-ds4f-prefill" :if-feature (:and :sbcl :linux)) ; its prefill there, layer-major
      (:file "cuda-ds4f-spec" :if-feature (:and :sbcl :linux)) ; its speculative steps there

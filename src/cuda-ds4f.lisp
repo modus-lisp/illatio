@@ -693,6 +693,8 @@
                               0 128 (sb-sys:vector-sap mask)))))
 
 (defun d4-make-cpu (m)
+  (unless (fboundp 'iq2xxs-dot-avx2)
+    (error "DeepSeek's experts on the CPUs need src/avx2.lisp, which needs SBCL 2.6.8 or later"))
   (let* ((cpus (physical-cpus)) (n (or *ds4f-cpu-threads* (length cpus)))
          (pool (make-pool n)) (k (ds4f-n-used m)) (d (ds4f-d m)) (ff (ds4f-ff-exp m)))
     ;; each participant held to its own core (the caller, participant 0, to the first)
