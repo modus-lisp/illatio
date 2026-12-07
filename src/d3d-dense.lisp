@@ -122,7 +122,7 @@
     (unless (member (model-arch m) '("qwen2" "qwen3" "llama") :test #'equal)
       (error "the Direct3D path runs qwen2, qwen3 and llama models; this is ~A" (model-arch m)))
     (let ((dm (%make-dmodel)) (f (d3d-open path)))
-      (dolist (k '("repack_q8" "embed_q8" "rmsnorm" "quantize_q8" "matvec_q8" "rope_store" "attn_decode" "swiglu"
+      (dolist (k '("repack_q8" "embed_q8" "rmsnorm" "quantize_q8" "matmul_q8" "matvec_q8" "rope_store" "attention" "swiglu"
                    "add"))
         (d3d-kernel dm k))
       (unwind-protect
@@ -144,8 +144,11 @@
 
 ;;; --- a context's buffers ----------------------------------------------------------------------------------------
 
+(defparameter *d3d-batch* 32 "Tokens a pass takes at most in a prefill (each buffer is sized for this many).")
+
 (defstruct (dctx (:constructor %make-dctx))
   x h q k v att fa fb xq xs logits scores rope kc vc
+  (rope-table (make-array 0 :element-type 'single-float))
   (consts (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)))
 
 (defun d3d-state (ctx)
@@ -153,16 +156,17 @@
       (setf (getf (context-plist ctx) :d3d) (make-d3d-state ctx))))
 
 (defun make-d3d-state (ctx)
-  (let* ((m (context-model ctx)) (n-ctx (context-n-ctx ctx))
+  (let* ((m (context-model ctx)) (n-ctx (context-n-ctx ctx)) (b *d3d-batch*)
          (d (model-d m)) (f (model-ffn m)) (hd (model-head-dim m))
          (qd (model-q-dim m)) (kvd (* (model-n-kv-head m) hd)) (mx (max d qd f)))
     (flet ((buf (floats) (kiln-gpu:gpu-storage (* 4 (max 4 floats)))))
-      (%make-dctx :x (buf d) :h (buf (max d qd)) :q (buf qd) :k (buf kvd) :v (buf kvd) :att (buf qd)
-                  :fa (buf f) :fb (buf f)
-                  :xq (kiln-gpu:gpu-storage mx) :xs (buf (ceiling mx 32))
+      (%make-dctx :x (buf (* b d)) :h (buf (* b (max d qd))) :q (buf (* b qd)) :k (buf (* b kvd))
+                  :v (buf (* b kvd)) :att (buf (* b qd)) :fa (buf (* b f)) :fb (buf (* b f))
+                  :xq (kiln-gpu:gpu-storage (* b mx)) :xs (buf (* b (ceiling mx 32)))
                   :logits (buf (model-n-vocab m))
-                  :scores (buf (* (model-n-head m) n-ctx))
-                  :rope (buf hd)
+                  :scores (buf (* b (model-n-head m) n-ctx))
+                  :rope (buf (* b hd))
+                  :rope-table (make-array (* b hd) :element-type 'single-float)
                   :kc (coerce (loop repeat (model-n-layer m) collect (buf (* n-ctx kvd))) 'simple-vector)
                   :vc (coerce (loop repeat (model-n-layer m) collect (buf (* n-ctx kvd))) 'simple-vector)))))
 
@@ -199,77 +203,93 @@
 (defun d3d-norm (pass dm st x w out n eps &key (groups 1) (offset 0))
   (run pass dm st "rmsnorm" (list x (dvec-of dm w) out) (list n groups eps offset) groups))
 
-(defun d3d-quantize (pass dm st x n)
-  (run pass dm st "quantize_q8" (list x (dctx-xq st) (dctx-xs st)) (list (floor n 32)) (ceiling (floor n 32) 64)))
+(defun d3d-quantize (pass dm st x n &key (offset 0))
+  "N activations of X from OFFSET (a whole number of rows) to Q8_0, for D3D-MATMUL."
+  (let ((blocks (floor n 32)))
+    (run pass dm st "quantize_q8" (list x (dctx-xq st) (dctx-xs st)) (list blocks offset) (ceiling blocks 64))))
 
-(defun d3d-matvec (pass dm st w y &key bias add)
-  "Y = W x, x the activations D3D-QUANTIZE left (+ BIAS, + Y's own when ADD)."
+(defun d3d-matmul (pass dm st w y tokens &key bias add)
+  "Y = W X for TOKENS tokens' activations D3D-QUANTIZE left, a row of Y each (+ BIAS, + Y's own when ADD)."
   (let ((dw (dmat-of dm w)) (b (dvec-of dm bias)))
     (dolist (c (dmat-chunks dw))
       (destructuring-bind (qs d r0 n) c
-        (let ((groups (ceiling n 16)))
-          (run pass dm st "matvec_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
-               (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0)
-               (min groups 32768) (ceiling groups 32768)))))))
+        (if (= tokens 1)
+            (let ((groups (ceiling n 16)))
+              (run pass dm st "matvec_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
+                   (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0)
+                   (min groups 32768) (ceiling groups 32768)))
+            (run pass dm st "matmul_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
+                 (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0 (dmat-rows dw) tokens)
+                 (ceiling n 16) (ceiling tokens 8)))))))
 
-(defun d3d-embed (pass dm st w token)
+(defun d3d-embed (pass dm st w token offset)
   (let ((dw (dmat-of dm w)))
     (destructuring-bind (qs d r0 n) (find-if (lambda (c) (< token (+ (third c) (fourth c)))) (dmat-chunks dw))
       (declare (ignore n))
-      (run pass dm st "embed_q8" (list qs d (dctx-x st)) (list (- token r0) (dmat-cols dw))
+      (run pass dm st "embed_q8" (list qs d (dctx-x st)) (list (- token r0) (dmat-cols dw) offset)
            (ceiling (dmat-cols dw) 64)))))
 
-;;; --- a token ----------------------------------------------------------------------------------------------------
+;;; --- a pass: a token, or a chunk of a prompt ----------------------------------------------------------------------
 
-(defun d3d-forward (ctx token logits)
+(defun d3d-pass (ctx tokens logits)
+  "TOKENS (at most *D3D-BATCH*) at the next positions, in one compute pass; the last one's logits read back into
+   the context when LOGITS.  A token's arithmetic is the same however many share its pass."
   (let* ((m (context-model ctx)) (dm (model-d3d m)) (st (d3d-state ctx))
-         (pos (context-pos ctx)) (eps (model-eps m))
+         (pos (context-pos ctx)) (nt (length tokens)) (eps (model-eps m))
          (d (model-d m)) (f (model-ffn m)) (hd (model-head-dim m))
          (nh (model-n-head m)) (nkv (model-n-kv-head m)) (qd (model-q-dim m)))
-    (when (>= pos (context-n-ctx ctx))
+    (assert (<= 1 nt *d3d-batch*))
+    (when (> (+ pos nt) (context-n-ctx ctx))
       (error "context is full (~D tokens)" (context-n-ctx ctx)))
-    (multiple-value-bind (cos sin) (rope-table hd pos (model-rope-base m))
-      (let ((tab (make-array hd :element-type 'single-float)))
-        (replace tab cos) (replace tab sin :start1 (floor hd 2))
-        (kiln-gpu:gpu-write (dctx-rope st) tab)))
+    (let ((tab (dctx-rope-table st)) (half (floor hd 2)))
+      (dotimes (j nt)
+        (multiple-value-bind (cos sin) (rope-table hd (+ pos j) (model-rope-base m))
+          (replace tab cos :start1 (* j hd)) (replace tab sin :start1 (+ (* j hd) half))))
+      (kiln-gpu:gpu-write (dctx-rope st) (if (= nt *d3d-batch*) tab (subseq tab 0 (* nt hd)))))
     (kiln-gpu:with-gpu-compute (p)
-      (d3d-embed p dm st (model-token-embd m) token)
+      (loop for tok in tokens for j from 0 do (d3d-embed p dm st (model-token-embd m) tok (* j d)))
       (loop for li below (model-n-layer m)
             for l = (svref (model-layers m) li)
-            do (d3d-norm p dm st (dctx-x st) (layer-attn-norm l) (dctx-h st) d eps)
-               (d3d-quantize p dm st (dctx-h st) d)
-               (d3d-matvec p dm st (layer-wq l) (dctx-q st) :bias (layer-bq l))
-               (d3d-matvec p dm st (layer-wk l) (dctx-k st) :bias (layer-bk l))
-               (d3d-matvec p dm st (layer-wv l) (dctx-v st) :bias (layer-bv l))
-               (when (layer-q-norm l) (d3d-norm p dm st (dctx-q st) (layer-q-norm l) (dctx-q st) hd eps :groups nh))
-               (when (layer-k-norm l) (d3d-norm p dm st (dctx-k st) (layer-k-norm l) (dctx-k st) hd eps :groups nkv))
+            do (d3d-norm p dm st (dctx-x st) (layer-attn-norm l) (dctx-h st) d eps :groups nt)
+               (d3d-quantize p dm st (dctx-h st) (* nt d))
+               (d3d-matmul p dm st (layer-wq l) (dctx-q st) nt :bias (layer-bq l))
+               (d3d-matmul p dm st (layer-wk l) (dctx-k st) nt :bias (layer-bk l))
+               (d3d-matmul p dm st (layer-wv l) (dctx-v st) nt :bias (layer-bv l))
+               (when (layer-q-norm l)
+                 (d3d-norm p dm st (dctx-q st) (layer-q-norm l) (dctx-q st) hd eps :groups (* nt nh)))
+               (when (layer-k-norm l)
+                 (d3d-norm p dm st (dctx-k st) (layer-k-norm l) (dctx-k st) hd eps :groups (* nt nkv)))
                (run p dm st "rope_store"
                     (list (dctx-q st) (dctx-k st) (dctx-v st) (svref (dctx-kc st) li) (svref (dctx-vc st) li)
                           (dctx-rope st))
                     (list hd nh nkv pos (if (model-rope-neox m) 1 0))
-                    (+ nh nkv))
-               (run p dm st "attn_decode"
+                    (+ nh nkv) nt)
+               (run p dm st "attention"
                     (list (dctx-q st) (svref (dctx-kc st) li) (svref (dctx-vc st) li) (dctx-att st) (dctx-scores st))
                     (list hd (floor nh nkv) nkv (1+ pos) (context-n-ctx ctx) (/ 1f0 (sqrt (float hd 1f0))))
-                    nh)
-               (d3d-quantize p dm st (dctx-att st) qd)
-               (d3d-matvec p dm st (layer-wo l) (dctx-x st) :add t)
-               (d3d-norm p dm st (dctx-x st) (layer-ffn-norm l) (dctx-h st) d eps)
-               (d3d-quantize p dm st (dctx-h st) d)
-               (d3d-matvec p dm st (layer-wgate l) (dctx-fa st))
-               (d3d-matvec p dm st (layer-wup l) (dctx-fb st))
-               (run p dm st "swiglu" (list (dctx-fa st) (dctx-fb st)) (list f) (ceiling f 64))
-               (d3d-quantize p dm st (dctx-fa st) f)
-               (d3d-matvec p dm st (layer-wdown l) (dctx-x st) :add t))
-      (when logits
-        (d3d-norm p dm st (dctx-x st) (model-output-norm m) (dctx-h st) d eps)
-        (d3d-quantize p dm st (dctx-h st) d)
-        (d3d-matvec p dm st (model-output m) (dctx-logits st))))
-    (incf (context-pos ctx))
+                    nh nt)
+               (d3d-quantize p dm st (dctx-att st) (* nt qd))
+               (d3d-matmul p dm st (layer-wo l) (dctx-x st) nt :add t)
+               (d3d-norm p dm st (dctx-x st) (layer-ffn-norm l) (dctx-h st) d eps :groups nt)
+               (d3d-quantize p dm st (dctx-h st) (* nt d))
+               (d3d-matmul p dm st (layer-wgate l) (dctx-fa st) nt)
+               (d3d-matmul p dm st (layer-wup l) (dctx-fb st) nt)
+               (run p dm st "swiglu" (list (dctx-fa st) (dctx-fb st)) (list (* nt f)) (ceiling (* nt f) 64))
+               (d3d-quantize p dm st (dctx-fa st) (* nt f))
+               (d3d-matmul p dm st (layer-wdown l) (dctx-x st) nt :add t))
+      (when logits                                     ; the last token's only
+        (d3d-norm p dm st (dctx-x st) (model-output-norm m) (dctx-h st) d eps :offset (* (1- nt) d))
+        (d3d-quantize p dm st (dctx-h st) d :offset (* (1- nt) d))
+        (d3d-matmul p dm st (model-output m) (dctx-logits st) 1)))
+    (incf (context-pos ctx) nt)
     (when logits (kiln-gpu:gpu-read (dctx-logits st) (context-logits ctx)))
     ctx))
 
+(defun d3d-forward (ctx token logits) (d3d-pass ctx (list token) logits))
+
 (defun d3d-eval (ctx tokens)
-  "Feed TOKENS a token a pass; only the last one's logits are read."
-  (loop for (tok . more) on tokens do (d3d-forward ctx tok (null more)))
+  "Feed TOKENS, *D3D-BATCH* a pass; only the last one's logits are read."
+  (loop for rest = tokens then (nthcdr *d3d-batch* rest)
+        while rest
+        do (d3d-pass ctx (subseq rest 0 (min *d3d-batch* (length rest))) (null (nthcdr *d3d-batch* rest))))
   ctx)

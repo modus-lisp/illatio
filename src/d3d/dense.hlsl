@@ -42,13 +42,13 @@ void repack_q8(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
 }
 
 // --- one row of a Q8_0 matrix as floats: the token's embedding.
-// u0 int8s, u1 scales (the row's chunk), u2 x out.  c0.x row in the chunk, c0.y cols.
+// u0 int8s, u1 scales (the row's chunk), u2 x out.  c0.x row in the chunk, c0.y cols, c0.z where in x (elements).
 [numthreads(64, 1, 1)]
 void embed_q8(uint3 id : SV_DispatchThreadID) {
   uint i = id.x;
   if (i >= c0.y) return;
   uint e = c0.x * c0.y + i;
-  st(u2, i, (float)sx8(u0.Load(e & ~3u), e & 3u) * ld(u1, e / 32u));
+  st(u2, c0.z + i, (float)sx8(u0.Load(e & ~3u), e & 3u) * ld(u1, e / 32u));
 }
 
 // --- RMS norm: out = x * (1/sqrt(mean(x^2) + eps)) * w, over C0.Y groups of C0.X elements (a head each, or one).
@@ -70,31 +70,73 @@ void rmsnorm(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
 }
 
 // --- activations to Q8_0: a thread a block of 32.
-// u0 x, u1 int8s out, u2 scales out.  c0.x blocks.
+// u0 x, u1 int8s out, u2 scales out.  c0.x blocks, c0.y where in x they start (elements).
 [numthreads(64, 1, 1)]
 void quantize_q8(uint3 id : SV_DispatchThreadID) {
-  uint b = id.x;
+  uint b = id.x, xo = c0.y + b * 32u;
   if (b >= c0.x) return;
   float amax = 0;
-  for (uint j = 0; j < 32; j++) amax = max(amax, abs(ld(u0, b * 32u + j)));
+  for (uint j = 0; j < 32; j++) amax = max(amax, abs(ld(u0, xo + j)));
   float d = amax / 127.0f;
   float idv = d == 0 ? 0 : 1.0f / d;
   st(u2, b, f16tof32(f32tof16(d)));
   [unroll] for (uint w = 0; w < 8; w++) {
     uint word = 0;
     [unroll] for (uint k = 0; k < 4; k++) {
-      int q = (int)round(ld(u0, b * 32u + 4u * w + k) * idv);       // round: half to even
+      int q = (int)round(ld(u0, xo + 4u * w + k) * idv);       // round: half to even
       word |= ((uint)q & 0xFFu) << (8u * k);
     }
     u1.Store(b * 32u + 4u * w, word);
   }
 }
 
-// --- y = W x for a Q8_0 W and Q8_0 x: four threads a row (each a quarter of its blocks), sixteen rows a group.
+// --- Y = W X for a Q8_0 W and the Q8_0 activations of up to 8 tokens (a column of groups each 8): four threads a
+// row (each a quarter of its blocks), sixteen rows a group; a weight word is read once for all the tokens.  A
+// token's sums are taken in the same order however many there are.
+// u0 W int8s, u1 W scales (a chunk of its rows), u2 X int8s, u3 X scales (a token's after another's), u4 Y (a
+// token's row of c1.x after another's), u5 bias.  c0.x rows in the chunk, c0.y blocks a row, c0.z flags: 1 add the
+// bias, 2 add into Y (a residual); c0.w the chunk's first row; c1.x Y's row length, c1.y tokens.
+groupshared float part[64 * 8];
+[numthreads(64, 1, 1)]
+void matmul_q8(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
+  uint row = g.x * 16u + t.x / 4u, lane = t.x & 3u;
+  uint nb = c0.y, t0 = g.y * 8u, nt = min(8u, c1.y - t0);
+  float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+  if (row < c0.x) {
+    for (uint b = lane; b < nb; b += 4u) {
+      uint blk = row * nb + b, wb = blk * 32u;
+      uint a[8];
+      [unroll] for (uint w = 0; w < 8; w++) a[w] = u0.Load(wb + 4u * w);
+      float dw = ld(u1, blk);
+      for (uint j = 0; j < nt; j++) {
+        uint xb = ((t0 + j) * nb + b) * 32u;
+        int isum = 0;
+        [unroll] for (uint w2 = 0; w2 < 8; w2++) {
+          uint x = u2.Load(xb + 4u * w2);
+          [unroll] for (uint k = 0; k < 4; k++) isum += sx8(a[w2], k) * sx8(x, k);
+        }
+        acc[j] += (float)isum * (dw * ld(u3, (t0 + j) * nb + b));
+      }
+    }
+  }
+  [unroll] for (uint j2 = 0; j2 < 8; j2++) part[j2 * 64u + t.x] = acc[j2];
+  GroupMemoryBarrierWithGroupSync();
+  if (lane == 0 && row < c0.x) {
+    for (uint j3 = 0; j3 < nt; j3++) {
+      uint p = j3 * 64u + t.x;
+      float y = (part[p] + part[p + 1]) + (part[p + 2] + part[p + 3]);
+      uint oi = (t0 + j3) * c1.x + c0.w + row;
+      if (c0.z & 1u) y += ld(u5, c0.w + row);
+      if (c0.z & 2u) y += ld(u4, oi);
+      st(u4, oi, y);
+    }
+  }
+}
+
+// --- y = W x for one token (MATMUL_Q8's sums for one, without its tiles: faster for one): four threads a row (each a quarter of its blocks), sixteen rows a group.
 // u0 W int8s, u1 W scales (a chunk of its rows), u2 x int8s, u3 x scales, u4 y, u5 bias.  c0.x rows in the chunk,
 // c0.y blocks a row, c0.z flags: 1 add the bias, 2 add into y (a residual); c0.w the chunk's first row.
 // Two dimensions of groups when there are more than 32768.
-groupshared float part[64];
 [numthreads(64, 1, 1)]
 void matvec_q8(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
   uint row = (g.y * 32768u + g.x) * 16u + t.x / 4u, lane = t.x & 3u;
@@ -122,36 +164,40 @@ void matvec_q8(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
   }
 }
 
-// --- RoPE on Q's and K's heads, from the CPU's table, then K and V into the cache at the position.
-// u0 q, u1 k, u2 v, u3 K cache, u4 V cache, u5 the table (cos then sin, head-dim/2 each).
-// c0.x head dim, c0.y Q heads, c0.z KV heads, c0.w position; c1.x neox.  A group a head (Q's, then K's).
+// --- RoPE on Q's and K's heads, from the CPU's table, then K and V into the cache at the position: a group a head
+// (Q's, then K's) of a token (g.y), the tokens at positions c0.w, c0.w+1, ...
+// u0 q, u1 k, u2 v (a token's after another's), u3 K cache, u4 V cache, u5 the table (a token's cos then sin,
+// head-dim/2 each, after another's).  c0.x head dim, c0.y Q heads, c0.z KV heads, c0.w the first position; c1.x neox.
 [numthreads(64, 1, 1)]
 void rope_store(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
-  uint hd = c0.x, half = hd / 2u, h = g.x, kvd = c0.z * hd;
+  uint hd = c0.x, half = hd / 2u, h = g.x, kvd = c0.z * hd, tok = g.y, pos = c0.w + tok;
   bool isq = h < c0.y;
-  uint o = (isq ? h : h - c0.y) * hd;
+  uint o = (isq ? h : h - c0.y) * hd, to = tok * hd;
+  uint qb = tok * c0.y * hd, kb = tok * kvd;
   for (uint i = t.x; i < half; i += 64u) {
     uint a = c1.x ? o + i : o + 2u * i, b = c1.x ? o + i + half : o + 2u * i + 1u;
-    float c = ld(u5, i), s = ld(u5, half + i);
+    float c = ld(u5, to + i), s = ld(u5, to + half + i);
     if (isq) {
-      float x0 = ld(u0, a), x1 = ld(u0, b);
-      st(u0, a, x0 * c - x1 * s); st(u0, b, x0 * s + x1 * c);
+      float x0 = ld(u0, qb + a), x1 = ld(u0, qb + b);
+      st(u0, qb + a, x0 * c - x1 * s); st(u0, qb + b, x0 * s + x1 * c);
     } else {
-      float x0 = ld(u1, a), x1 = ld(u1, b);
+      float x0 = ld(u1, kb + a), x1 = ld(u1, kb + b);
       float r0 = x0 * c - x1 * s, r1 = x0 * s + x1 * c;
-      st(u3, c0.w * kvd + a, r0); st(u3, c0.w * kvd + b, r1);
-      st(u4, c0.w * kvd + a, ld(u2, a)); st(u4, c0.w * kvd + b, ld(u2, b));
+      st(u3, pos * kvd + a, r0); st(u3, pos * kvd + b, r1);
+      st(u4, pos * kvd + a, ld(u2, kb + a)); st(u4, pos * kvd + b, ld(u2, kb + b));
     }
   }
 }
 
-// --- attention, decode: a group a query head.  Scores into a scratch row, softmax, then V weighted.
-// u0 q, u1 K cache, u2 V cache, u3 out, u4 scores scratch (heads x context).
-// c0.x head dim, c0.y Q heads per KV head, c0.z KV heads, c0.w positions (pos+1); c1.x context, c1.y scale bits.
+// --- attention: a group a query head (g.x) of a token (g.y), which sees c0.w + g.y positions (causal).  Scores
+// into a scratch row, softmax, then V weighted.
+// u0 q, u3 out (a token's after another's), u1 K cache, u2 V cache, u4 scores scratch (tokens x heads x context).
+// c0.x head dim, c0.y Q heads per KV head, c0.z KV heads, c0.w the first token's positions (pos+1); c1.x context,
+// c1.y scale bits.
 [numthreads(64, 1, 1)]
-void attn_decode(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
-  uint hd = c0.x, h = g.x, n = c0.w, kvd = c0.z * hd;
-  uint ko = (h / c0.y) * hd, qo = h * hd, so = h * c1.x;
+void attention(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
+  uint hd = c0.x, h = g.x, n = c0.w + g.y, kvd = c0.z * hd, nh = c0.y * c0.z;
+  uint ko = (h / c0.y) * hd, qo = (g.y * nh + h) * hd, so = (g.y * nh + h) * c1.x;
   float scale = asfloat(c1.y);
   float mx = -3.4e38f;
   for (uint p = t.x; p < n; p += 64u) {
