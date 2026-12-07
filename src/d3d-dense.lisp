@@ -3,10 +3,10 @@
 ;;;
 ;;; Loaded after vessel's gpu.lisp (it needs the KILN-GPU package), so it is a system of its own, illatio/d3d, that
 ;;; nothing else depends on.  The matrices are left in the file when the model loads (GMATs, as for Metal and CUDA)
-;;; and go to the GPU once, as the file has them: Q8_0's 34-byte blocks, read unaligned there.  Direct3D 11 caps a
-;;; buffer (128 MB on a small device), so a matrix is held in chunks of whole rows, *D3D-CHUNK-BYTES* at most; a
-;;; product runs a dispatch a chunk.  A token is one compute pass -- the embedding, every layer, the output -- and the
-;;; CPU reads back only the logits.
+;;; and go to the GPU once, as the file has them -- Q8_0's 34-byte blocks -- to be split there into aligned int8s and
+;;; float scales (REPACK_Q8).  Direct3D 11 caps a buffer (128 MB on a small device), so a matrix is held in chunks of
+;;; whole rows, *D3D-CHUNK-BYTES* at most; a product runs a dispatch a chunk.  A token is one compute pass -- the
+;;; embedding, every layer, the output -- and the CPU reads back only the logits.
 ;;;
 ;;; The arithmetic is the CPU path's (model.lisp): activations quantized to Q8_0 as ggml does, RMS norms, RoPE from
 ;;; ROPE-TABLE's own cos and sin, softmax with exp in floats.  The sums the CPU takes in double are floats here.
@@ -19,7 +19,7 @@
 
 (defstruct (dmat (:constructor %make-dmat))
   name (rows 0 :type fixnum) (cols 0 :type fixnum)
-  (chunks '()))                         ; (buffer first-row rows) each, in order
+  (chunks '()))                         ; (int8s scales first-row rows) each, in order
 
 (defstruct (dmodel (:constructor %make-dmodel))
   (mats (make-hash-table))              ; a GMAT's offset in the file -> DMAT (a tied output is the embedding)
@@ -84,18 +84,28 @@
     (read-sequence v (d3d-file-stream f))
     v))
 
-(defun upload-dmat (f g)
+(defun upload-dmat (dm f g)
+  "GMAT G to the GPU, a chunk of rows at a time: the file's blocks copied up, then split there (REPACK_Q8) into
+   aligned int8s and float scales."
   (unless (eq (gmat-type g) :q8_0)
     (error "the Direct3D path multiplies Q8_0; ~A is ~A" (gmat-name g) (gmat-type g)))
-  (let* ((rb (gmat-row-bytes g)) (rows (gmat-rows g))
+  (let* ((rb (gmat-row-bytes g)) (rows (gmat-rows g)) (cols (gmat-cols g))
          (per (max 1 (min rows (floor *d3d-chunk-bytes* rb)))))
-    (%make-dmat :name (gmat-name g) :rows rows :cols (gmat-cols g)
+    (%make-dmat :name (gmat-name g) :rows rows :cols cols
                 :chunks (loop for r0 from 0 below rows by per
                               for n = (min per (- rows r0))
-                              collect (list (or (kiln-gpu:gpu-storage
-                                                 (d3d-bytes f (+ (gmat-offset g) (* r0 rb)) (* n rb)))
-                                                (error "no GPU buffer for ~A" (gmat-name g)))
-                                            r0 n)))))
+                              for nb = (* n (floor cols 32))
+                              collect (let ((raw (kiln-gpu:gpu-storage (d3d-bytes f (+ (gmat-offset g) (* r0 rb))
+                                                                                  (* n rb))))
+                                            (qs (kiln-gpu:gpu-storage (* n cols)))
+                                            (d (kiln-gpu:gpu-storage (* 4 nb))))
+                                        (unless (and raw qs d) (error "no GPU buffer for ~A" (gmat-name g)))
+                                        (let ((groups (ceiling nb 64)))
+                                          (kiln-gpu:with-gpu-compute (p)
+                                            (run p dm nil "repack_q8" (list raw qs d) (list nb)
+                                                 (min groups 32768) (ceiling groups 32768))))
+                                        (kiln-gpu:gpu-free raw)
+                                        (list qs d r0 n))))))
 
 (defun model-gmats (m)
   (remove-duplicates
@@ -112,9 +122,12 @@
     (unless (member (model-arch m) '("qwen2" "qwen3" "llama") :test #'equal)
       (error "the Direct3D path runs qwen2, qwen3 and llama models; this is ~A" (model-arch m)))
     (let ((dm (%make-dmodel)) (f (d3d-open path)))
+      (dolist (k '("repack_q8" "embed_q8" "rmsnorm" "quantize_q8" "matvec_q8" "rope_store" "attn_decode" "swiglu"
+                   "add"))
+        (d3d-kernel dm k))
       (unwind-protect
            (dolist (g (model-gmats m))
-             (setf (gethash (gmat-offset g) (dmodel-mats dm)) (upload-dmat f g)))
+             (setf (gethash (gmat-offset g) (dmodel-mats dm)) (upload-dmat dm f g)))
         (d3d-close f))
       (flet ((vec (v) (when v
                         (or (gethash v (dmodel-vecs dm))
@@ -123,8 +136,6 @@
         (loop for l across (model-layers m)
               do (mapc #'vec (list (layer-attn-norm l) (layer-ffn-norm l) (layer-q-norm l) (layer-k-norm l)
                                    (layer-bq l) (layer-bk l) (layer-bv l)))))
-      (dolist (k '("embed_q8" "rmsnorm" "quantize_q8" "matvec_q8" "rope_store" "attn_decode" "swiglu" "add"))
-        (d3d-kernel dm k))
       (setf (model-d3d m) dm)
       m)))
 
@@ -169,11 +180,14 @@
 
 (defun %u32 (x) (if (floatp x) (single-bits (float x 1f0)) (ldb (byte 32 0) x)))
 
+(defvar *d3d-consts* (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0))
+
 (defun run (pass dm st kernel buffers constants gx &optional (gy 1))
-  "KERNEL over GX x GY groups, BUFFERS at u0, u1, ... (NIL leaves a slot), CONSTANTS (integers, floats) in c0..c3."
+  "KERNEL over GX x GY groups, BUFFERS at u0, u1, ... (NIL leaves a slot), CONSTANTS (integers, floats) in c0..c3.
+   ST, a context's state, or NIL."
   (kiln-gpu:gpu-use pass (d3d-kernel dm kernel))
   (loop for b in buffers for i from 0 when b do (kiln-gpu:gpu-bind pass b i))
-  (let ((c (dctx-consts st)))
+  (let ((c (if st (dctx-consts st) *d3d-consts*)))
     (fill c 0)
     (loop for x in constants for o from 0 by 4
           do (let ((w (%u32 x)))
@@ -192,16 +206,17 @@
   "Y = W x, x the activations D3D-QUANTIZE left (+ BIAS, + Y's own when ADD)."
   (let ((dw (dmat-of dm w)) (b (dvec-of dm bias)))
     (dolist (c (dmat-chunks dw))
-      (destructuring-bind (buf r0 n) c
-        (run pass dm st "matvec_q8" (list buf nil (dctx-xq st) (dctx-xs st) y b)
-             (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0)
-             (min n 32768) (ceiling n 32768))))))
+      (destructuring-bind (qs d r0 n) c
+        (let ((groups (ceiling n 16)))
+          (run pass dm st "matvec_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
+               (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0)
+               (min groups 32768) (ceiling groups 32768)))))))
 
 (defun d3d-embed (pass dm st w token)
   (let ((dw (dmat-of dm w)))
-    (destructuring-bind (buf r0 n) (find-if (lambda (c) (< token (+ (second c) (third c)))) (dmat-chunks dw))
+    (destructuring-bind (qs d r0 n) (find-if (lambda (c) (< token (+ (third c) (fourth c)))) (dmat-chunks dw))
       (declare (ignore n))
-      (run pass dm st "embed_q8" (list buf nil (dctx-x st)) (list (- token r0) (dmat-cols dw))
+      (run pass dm st "embed_q8" (list qs d (dctx-x st)) (list (- token r0) (dmat-cols dw))
            (ceiling (dmat-cols dw) 64)))))
 
 ;;; --- a token ----------------------------------------------------------------------------------------------------

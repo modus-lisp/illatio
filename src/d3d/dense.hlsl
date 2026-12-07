@@ -29,18 +29,26 @@ uint load_any(RWByteAddressBuffer b, uint off) {
 
 int sx8(uint w, uint k) { return ((int)(w << (24u - 8u * k))) >> 24; }   // byte K of W, sign-extended
 
-// --- Q8_0 matrices stay as the file has them: rows of 34-byte blocks (a half scale, 32 int8s), so a block's
-// words are not aligned and LOAD_ANY reads them.
-float blk_d(RWByteAddressBuffer b, uint blk) { return f16tof32(load_any(b, blk * 34u) & 0xFFFFu); }
+// --- Q8_0 matrices: the file's 34-byte blocks (a half scale, 32 int8s) are split once, as they arrive, into a
+// row-major array of int8s (4-byte aligned) and one of float scales.
+// u0 the file's blocks, u1 int8s out, u2 scales out.  c0.x blocks.  Two dimensions of groups (65535 at most each).
+[numthreads(64, 1, 1)]
+void repack_q8(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
+  uint b = (g.y * 32768u + g.x) * 64u + t.x;
+  if (b >= c0.x) return;
+  uint src = b * 34u;
+  st(u2, b, f16tof32(load_any(u0, src) & 0xFFFFu));
+  [unroll] for (uint j = 0; j < 8; j++) u1.Store(b * 32u + 4u * j, load_any(u0, src + 2u + 4u * j));
+}
 
 // --- one row of a Q8_0 matrix as floats: the token's embedding.
-// u0 the matrix (its rows' chunk), u2 x out.  c0.x row in the chunk, c0.y cols.
+// u0 int8s, u1 scales (the row's chunk), u2 x out.  c0.x row in the chunk, c0.y cols.
 [numthreads(64, 1, 1)]
 void embed_q8(uint3 id : SV_DispatchThreadID) {
   uint i = id.x;
   if (i >= c0.y) return;
-  uint e = c0.x * c0.y + i, blk = e / 32u, off = blk * 34u + 2u + (e & 31u);
-  st(u2, i, (float)sx8(load_any(u0, off), 0) * blk_d(u0, blk));
+  uint e = c0.x * c0.y + i;
+  st(u2, i, (float)sx8(u0.Load(e & ~3u), e & 3u) * ld(u1, e / 32u));
 }
 
 // --- RMS norm: out = x * (1/sqrt(mean(x^2) + eps)) * w, over C0.Y groups of C0.X elements (a head each, or one).
@@ -82,34 +90,32 @@ void quantize_q8(uint3 id : SV_DispatchThreadID) {
   }
 }
 
-// --- y = W x for a Q8_0 W and Q8_0 x: a group of 64 threads a row, the blocks shared out and summed.
-// u0 W (a chunk of its rows), u2 x int8s, u3 x scales, u4 y, u5 bias.  c0.x rows in the chunk, c0.y blocks a row,
-// c0.z flags: 1 add the bias, 2 add into y (a residual); c0.w the chunk's first row.
-// Two dimensions of groups when there are more rows than one may hold (65535).
+// --- y = W x for a Q8_0 W and Q8_0 x: four threads a row (each a quarter of its blocks), sixteen rows a group.
+// u0 W int8s, u1 W scales (a chunk of its rows), u2 x int8s, u3 x scales, u4 y, u5 bias.  c0.x rows in the chunk,
+// c0.y blocks a row, c0.z flags: 1 add the bias, 2 add into y (a residual); c0.w the chunk's first row.
+// Two dimensions of groups when there are more than 32768.
 groupshared float part[64];
 [numthreads(64, 1, 1)]
 void matvec_q8(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
-  uint row = g.y * 32768u + g.x;
-  if (row >= c0.x) return;
-  uint nb = c0.y, oi = c0.w + row;
+  uint row = (g.y * 32768u + g.x) * 16u + t.x / 4u, lane = t.x & 3u;
+  uint nb = c0.y;
   float acc = 0;
-  for (uint b = t.x; b < nb; b += 64u) {
-    uint blk = row * nb + b, wb = blk * 34u + 2u, xb = b * 32u;
-    int isum = 0;
-    [unroll] for (uint w = 0; w < 8; w++) {
-      uint a = load_any(u0, wb + 4u * w), x = u2.Load(xb + 4u * w);
-      [unroll] for (uint k = 0; k < 4; k++) isum += sx8(a, k) * sx8(x, k);
+  if (row < c0.x) {
+    for (uint b = lane; b < nb; b += 4u) {
+      uint blk = row * nb + b, wb = blk * 32u, xb = b * 32u;
+      int isum = 0;
+      [unroll] for (uint w = 0; w < 8; w++) {
+        uint a = u0.Load(wb + 4u * w), x = u2.Load(xb + 4u * w);
+        [unroll] for (uint k = 0; k < 4; k++) isum += sx8(a, k) * sx8(x, k);
+      }
+      acc += (float)isum * (ld(u1, blk) * ld(u3, b));
     }
-    acc += (float)isum * (blk_d(u0, blk) * ld(u3, b));
   }
   part[t.x] = acc;
   GroupMemoryBarrierWithGroupSync();
-  for (uint k = 32u; k > 0; k >>= 1) {
-    if (t.x < k) part[t.x] += part[t.x + k];
-    GroupMemoryBarrierWithGroupSync();
-  }
-  if (t.x == 0) {
-    float y = part[0];
+  if (lane == 0 && row < c0.x) {
+    float y = (part[t.x] + part[t.x + 1]) + (part[t.x + 2] + part[t.x + 3]);
+    uint oi = c0.w + row;
     if (c0.z & 1u) y += ld(u5, oi);
     if (c0.z & 2u) y += ld(u4, oi);
     st(u4, oi, y);
