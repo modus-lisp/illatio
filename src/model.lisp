@@ -54,6 +54,7 @@
   pool
   gpu                                   ; a GMODEL when the GPU runs it (metal-qwen35.lisp)
   cuda                                  ; a CMODEL when an NVIDIA GPU runs it (cuda-dense.lisp)
+  d3d                                   ; a DMODEL when Direct3D runs it (d3d-dense.lisp, system illatio/d3d)
   impl                                  ; a DS4F when the model is DeepSeek V4 Flash (ds4f.lisp)
   (notes '()))                          ; a plist: things said once (warnings)
 
@@ -424,6 +425,8 @@
   #+(and sbcl linux)
   (when (model-cuda (context-model ctx))
     (return-from forward-1 (cuda-forward ctx token logits)))
+  (when (model-d3d (context-model ctx))
+    (return-from forward-1 (funcall 'd3d-forward ctx token logits)))
   (when (model-recurrent-p (context-model ctx))
     (return-from forward-1 (forward-qwen35 ctx token :logits logits)))
   (let* ((m (context-model ctx))
@@ -502,6 +505,7 @@
   (disown-static-vectors ctx)
   #+(and sbcl linux) (free-cuda-state ctx)
   #+(and sbcl darwin) (free-gpu-states ctx)
+  (when (getf (context-plist ctx) :d3d) (funcall 'free-d3d-state ctx))
   (map nil #'free-static-vector (context-static-vectors ctx))
   (setf (context-k-cache ctx) nil (context-v-cache ctx) nil)
   (remf (context-plist ctx) :q35)

@@ -71,6 +71,12 @@
      (:file "ds4f-spec" :if-feature (:and :sbcl (:or :darwin :linux))))))  ; a few tokens a step, guessed from the context
   :in-order-to ((test-op (test-op "illatio/test"))))
 
+(defsystem "illatio/d3d"
+  :description "The dense models (qwen2, qwen3, llama; Q8_0) on Direct3D 11, through vessel's kiln-gpu: load
+                vessel's gpu.lisp (and its Windows host) first."
+  :depends-on ("illatio")
+  :components ((:module "src" :components ((:file "d3d-dense") (:static-file "d3d/dense.hlsl")))))
+
 (defsystem "illatio/train"
   :description "Training: GPT-2's forward, backward and AdamW in f32, ported
                 from llm.c's CPU reference."

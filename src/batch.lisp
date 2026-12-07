@@ -299,6 +299,8 @@
   #+(and sbcl linux)
   (when (model-cuda (context-model ctx))
     (return-from eval-tokens (cuda-eval ctx tokens)))
+  (when (model-d3d (context-model ctx))
+    (return-from eval-tokens (funcall 'd3d-eval ctx tokens)))
   (if (null (rest tokens))
       (when tokens (forward ctx (first tokens)))
       (loop with batch = (if (model-recurrent-p (context-model ctx)) #'forward-batch-qwen35 #'forward-batch)
