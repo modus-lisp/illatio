@@ -16,6 +16,7 @@
 (in-package #:illatio)
 
 (defparameter *d3d-chunk-bytes* (* 64 1024 1024) "The most bytes of a matrix one GPU buffer holds.")
+(defparameter *d3d-part-bytes* nil "The most bytes copied to the GPU at a time, where that should be less than a whole buffer.")
 
 (defstruct (dmat (:constructor %make-dmat))
   name (rows 0 :type fixnum) (cols 0 :type fixnum)
@@ -96,7 +97,7 @@
            (list :address (d3d-file-buf f) n))))
 
 (defun dmat-uploads (dm f g)
-  "What copies GMAT G to the GPU, a chunk of rows at a time: a function for each chunk, answering its bytes in the file.
+  "What copies GMAT G to the GPU, a chunk of rows at a time or a part of one: functions, each answering its bytes in the file.
    The file's blocks are copied up, then split there (REPACK_Q8) into aligned int8s and float scales."
   (unless (eq (gmat-type g) :q8_0)
     (error "the Direct3D path multiplies Q8_0; ~A is ~A" (gmat-name g) (gmat-type g)))
@@ -105,21 +106,30 @@
          (blocks (* 4 (ceiling cols 128)))                ; the Lisp kernels' tiles: whole ones of 32 rows by 4 blocks
          (w (%make-dmat :name (gmat-name g) :rows rows :cols cols :chunks nil)))
     (setf (gethash (gmat-offset g) (dmodel-mats dm)) w)
-    (flet ((upload (r0 n)
-             (let ((raw (kiln-gpu:gpu-storage (d3d-bytes f (+ (gmat-offset g) (* r0 rb)) (* n rb))))
-                   (qs (kiln-gpu:gpu-storage (* 32 (ceiling n 32) 32 blocks)))
-                   (d (kiln-gpu:gpu-storage (* 4 (ceiling n 32) 32 blocks)))
-                   (nb (* n (floor cols 32))))
-               (unless (and raw qs d) (error "no GPU buffer for ~A" (gmat-name g)))
-               (let ((groups (ceiling nb 64)))
-                 (kiln-gpu:with-gpu-compute (p)
-                   (run p dm nil "repack_q8" (list raw qs d) (list nb (floor cols 32))
-                        (min groups 32768) (ceiling groups 32768))))
-               (kiln-gpu:gpu-free raw)
-               (setf (dmat-chunks w) (append (dmat-chunks w) (list (list qs d r0 n))))
-               (* n rb))))
-      (loop for r0 from 0 below rows by per
-            collect (let ((r0 r0) (n (min per (- rows r0)))) (lambda () (upload r0 n)))))))
+    (labels ((bytes (r0 n) (d3d-bytes f (+ (gmat-offset g) (* r0 rb)) (* n rb)))
+             (repack (raw r0 n)
+               (let ((qs (kiln-gpu:gpu-storage (* 32 (ceiling n 32) 32 blocks)))
+                     (d (kiln-gpu:gpu-storage (* 4 (ceiling n 32) 32 blocks)))
+                     (nb (* n (floor cols 32))))
+                 (unless (and raw qs d) (error "no GPU buffer for ~A" (gmat-name g)))
+                 (let ((groups (ceiling nb 64)))
+                   (kiln-gpu:with-gpu-compute (p)
+                     (run p dm nil "repack_q8" (list raw qs d) (list nb (floor cols 32))
+                          (min groups 32768) (ceiling groups 32768))))
+                 (kiln-gpu:gpu-free raw)
+                 (setf (dmat-chunks w) (append (dmat-chunks w) (list (list qs d r0 n))))))
+             (uploads (r0 n)
+               (let ((part (if *d3d-part-bytes* (* 2 (max 1 (floor *d3d-part-bytes* (* 2 rb)))) n)) (raw nil))
+                 (if (>= part n)
+                     (list (lambda () (repack (kiln-gpu:gpu-storage (bytes r0 n)) r0 n) (* n rb)))
+                     (loop for at from 0 below n by part
+                           collect (let ((at at) (m (min part (- n at))))
+                                     (lambda ()
+                                       (unless raw (setq raw (kiln-gpu:gpu-storage (* n rb))))
+                                       (kiln-gpu:gpu-write raw (bytes (+ r0 at) m) (* at rb))
+                                       (when (= (+ at m) n) (repack raw r0 n))
+                                       (* m rb))))))))
+      (loop for r0 from 0 below rows by per append (uploads r0 (min per (- rows r0)))))))
 
 (defun model-gmats (m)
   (remove-duplicates
@@ -131,7 +141,7 @@
 
 (defun loading-model-d3d (path)
   "The model at PATH run by Direct3D: its metadata, tokenizer and small vectors read as usual, its matrices still to be
-   copied to the GPU.  A function that copies some (*D3D-CHUNK-BYTES*, as it is now) each time it is called and answers
+   copied to the GPU.  A function that copies some (*D3D-PART-BYTES*, as it is now) each time it is called and answers
    how much is there, 0 to 1, and in the end the model."
   (let ((m (let ((*matrices-in-file* t)) (load-model path :threads 1))) (dm (%make-dmodel)))
     (unless (member (model-arch m) '("qwen2" "qwen3" "llama") :test #'equal)
