@@ -59,7 +59,8 @@
 
 (defun no-system-p ()
   "Is there no system under this Modus whose calls would read a file?"
-  #+modus (let ((p (find-symbol "%CAB-NO-OS-P" "MODUS.RUNTIME"))) (and p (fboundp p) (funcall p)))
+  #+modus (some (lambda (in) (let ((p (and (find-package in) (find-symbol "%CAB-NO-OS-P" in)))) (and p (fboundp p) (funcall p))))
+                 '("MODUS-INT" "MODUS.RUNTIME"))
   #-modus t)
 
 (defun d3d-open (path)

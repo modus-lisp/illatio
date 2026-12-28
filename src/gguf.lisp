@@ -56,12 +56,42 @@
 
 ;;; --- primitive readers ------------------------------------------------------
 
+;;; A header is millions of numbers of a few bytes (a vocabulary's strings, each with its length), so the file is read a
+;;; megabyte at a time and they are taken from that: a stream's own READ-BYTE is a good deal slower, and on a Modus whose
+;;; file is on another machine it took a minute.
+
+(deftype octets () '(simple-array (unsigned-byte 8) (*)))
+
+(defstruct (gin (:constructor %make-gin (stream)))
+  "STREAM read through BUFFER: AT to END is still to be taken, BEFORE bytes of the file came before the buffer."
+  stream (buffer (make-array (* 1024 1024) :element-type '(unsigned-byte 8)) :type octets)
+  (at 0 :type fixnum) (end 0 :type fixnum) (before 0 :type unsigned-byte))
+
+(defun gin-more (s n)
+  "At least N more bytes in S's buffer, from AT on."
+  (declare (type gin s) (type fixnum n))
+  (let* ((b (gin-buffer s)) (at (gin-at s)) (left (- (gin-end s) at)))
+    (when (> n (length b))
+      (let ((new (make-array n :element-type '(unsigned-byte 8)))) (replace new b :start2 at :end2 (gin-end s))
+        (setf (gin-buffer s) new)))
+    (unless (> n (length b)) (replace b b :start2 at :end2 (gin-end s)))
+    (setf (gin-before s) (+ (gin-before s) at) (gin-at s) 0
+          (gin-end s) (read-sequence (gin-buffer s) (gin-stream s) :start left))
+    (when (< (gin-end s) n) (error "GGUF: unexpected end of file"))))
+
 (defun read-uint (s n)
-  (let ((v 0))
-    (dotimes (i n v)
-      (let ((b (read-byte s nil)))
-        (unless b (error "GGUF: unexpected end of file"))
-        (setf v (logior v (ash b (* 8 i))))))))
+  (declare (type gin s) (type (integer 1 8) n))
+  (when (< (- (gin-end s) (gin-at s)) n) (gin-more s n))
+  (let ((b (gin-buffer s)) (at (gin-at s)))
+    (declare (type fixnum at))
+    (setf (gin-at s) (+ at n))
+    (if (and (= n 8) (/= 0 (aref b (+ at 7))))            ; may be past a fixnum
+        (loop for i below 8 sum (ash (aref b (+ at i)) (* 8 i)))
+        (let ((v 0))
+          (declare (type (unsigned-byte 56) v))
+          (loop for i of-type fixnum from (1- (min n 7)) downto 0
+                do (setf v (logior (ldb (byte 56 0) (ash v 8)) (aref b (+ at i)))))
+          v))))
 
 (defun read-sint (s n)
   (let ((v (read-uint s n)))
@@ -81,8 +111,9 @@
 (defun read-gguf-string (s)
   (let* ((n (read-uint s 8))
          (buf (make-array n :element-type '(unsigned-byte 8))))
-    (unless (= (read-sequence buf s) n)
-      (error "GGUF: truncated string"))
+    (when (< (- (gin-end s) (gin-at s)) n) (gin-more s n))
+    (replace buf (gin-buffer s) :start2 (gin-at s))
+    (incf (gin-at s) n)
     (utf8-decode buf)))
 
 (defun read-value (s type)
@@ -104,38 +135,38 @@
 
 (defun read-gguf (path)
   "Read the header, metadata and tensor directory of the GGUF file at PATH."
-  (with-open-file (s path :element-type '(unsigned-byte 8))
-    (let ((magic (read-uint s 4)))
+  (with-open-file (file path :element-type '(unsigned-byte 8))
+    (let* ((s (%make-gin file)) (magic (read-uint s 4)))
       (unless (= magic #x46554747)      ; "GGUF"
-        (error "~A is not a GGUF file" path)))
-    (let* ((g (%make-gguf :path (pathname path)))
-           (version (read-uint s 4))
-           (n-tensors (read-uint s 8))
-           (n-kv (read-uint s 8)))
-      (unless (member version '(2 3))
-        (error "GGUF version ~D is not supported (2 and 3 are)" version))
-      (setf (gguf-version g) version)
-      (dotimes (i n-kv)
-        (let* ((key (read-gguf-string s))
-               (type (read-uint s 4)))
-          (setf (gethash key (gguf-metadata g)) (read-value s type))))
-      (setf (gguf-alignment g) (meta g "general.alignment" 32))
-      (let ((order '()))
-        (dotimes (i n-tensors)
-          (let* ((name (read-gguf-string s))
-                 (nd (read-uint s 4))
-                 (dims (loop repeat nd collect (read-uint s 8)))
-                 (type (ggml-type (read-uint s 4)))
-                 (offset (read-uint s 8)))
-            (push name order)
-            (setf (gethash name (gguf-tensors g))
-                  (make-tensor-info :name name :dims dims :type type
-                                    :offset offset))))
-        (setf (gguf-tensor-order g) (nreverse order)))
-      (let ((a (gguf-alignment g))
-            (p (file-position s)))
-        (setf (gguf-data-offset g) (* a (ceiling p a))))
-      g)))
+        (error "~A is not a GGUF file" path))
+      (let* ((g (%make-gguf :path (pathname path)))
+             (version (read-uint s 4))
+             (n-tensors (read-uint s 8))
+             (n-kv (read-uint s 8)))
+        (unless (member version '(2 3))
+          (error "GGUF version ~D is not supported (2 and 3 are)" version))
+        (setf (gguf-version g) version)
+        (dotimes (i n-kv)
+          (let* ((key (read-gguf-string s))
+                 (type (read-uint s 4)))
+            (setf (gethash key (gguf-metadata g)) (read-value s type))))
+        (setf (gguf-alignment g) (meta g "general.alignment" 32))
+        (let ((order '()))
+          (dotimes (i n-tensors)
+            (let* ((name (read-gguf-string s))
+                   (nd (read-uint s 4))
+                   (dims (loop repeat nd collect (read-uint s 8)))
+                   (type (ggml-type (read-uint s 4)))
+                   (offset (read-uint s 8)))
+              (push name order)
+              (setf (gethash name (gguf-tensors g))
+                    (make-tensor-info :name name :dims dims :type type
+                                      :offset offset))))
+          (setf (gguf-tensor-order g) (nreverse order)))
+        (let ((a (gguf-alignment g))
+              (p (+ (gin-before s) (gin-at s))))
+          (setf (gguf-data-offset g) (* a (ceiling p a))))
+        g))))
 
 (defun gguf-tensor (g name &optional (errorp t))
   (or (gethash name (gguf-tensors g))
