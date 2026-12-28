@@ -26,7 +26,9 @@
   (vecs (make-hash-table :test 'eq))    ; f32 vector (a norm, a bias) -> buffer
   (kernels (make-hash-table :test 'equal)))
 
-(defvar *d3d-shader* nil "dense.hlsl, compiled once.")
+(defvar *d3d-shader* nil "dense.hlsl, compiled once; or the same kernels in another language (dense-kernels.lisp).")
+(defvar *d3d-constants* 0 "Where the kernels have their constants.")
+(defvar *d3d-tokens* 8 "The tokens a column of MATMUL_Q8's groups takes.")
 
 (defun d3d-source-path () (asdf:system-relative-pathname "illatio" "src/d3d/dense.hlsl"))
 
@@ -46,43 +48,48 @@
 ;;; --- the file's bytes to the GPU ----------------------------------------------------------------------------------
 
 ;;; On Modus a matrix goes from the file to native memory by the runtime's own read(2), never through a Lisp vector;
-;;; elsewhere through a byte vector (SBCL on Windows has none of this, but keeps the code honest).
+;;; elsewhere through a byte vector: on Modus without a system under it, where a file is one of a mounted volume (and on
+;;; SBCL on Windows, which has none of this, but keeps the code honest).
 
 (defun %rt (name) (or (find-symbol name "MODUS-INT") (error "modus has no ~A" name)))
 
 (defstruct (d3d-file (:constructor %make-d3d-file)) fd stream (buf 0) (size 0))
 
+(defun no-system-p ()
+  "Is there no system under this Modus whose calls would read a file?"
+  #+modus (let ((p (find-symbol "%CAB-NO-OS-P" "MODUS.RUNTIME"))) (and p (fboundp p) (funcall p)))
+  #-modus t)
+
 (defun d3d-open (path)
-  #+modus (let ((fd (funcall (%rt "%SYS-OPEN-RDONLY") (namestring path))))
-            (when (minusp fd) (error "cannot open ~A (~D)" path fd))
-            (%make-d3d-file :fd fd))
-  #-modus (%make-d3d-file :stream (open path :element-type '(unsigned-byte 8))))
+  (if (no-system-p)
+      (%make-d3d-file :stream (open path :element-type '(unsigned-byte 8)))
+      (let ((fd (funcall (%rt "%SYS-OPEN-RDONLY") (namestring path))))
+        (when (minusp fd) (error "cannot open ~A (~D)" path fd))
+        (%make-d3d-file :fd fd))))
 
 (defun d3d-close (f)
-  #+modus (progn (funcall (%rt "%SYS-CLOSE") (d3d-file-fd f))
-                 (unless (zerop (d3d-file-buf f)) (funcall (%rt "W32-FREE") (d3d-file-buf f) (d3d-file-size f))))
-  #-modus (close (d3d-file-stream f)))
+  (cond ((d3d-file-stream f) (close (d3d-file-stream f)))
+        (t (funcall (%rt "%SYS-CLOSE") (d3d-file-fd f))
+           (unless (zerop (d3d-file-buf f)) (funcall (%rt "W32-FREE") (d3d-file-buf f) (d3d-file-size f))))))
 
 (defun d3d-bytes (f offset n)
-  "N bytes of the file at OFFSET as kiln-gpu data: (:address A N) on Modus, else a byte vector."
-  #+modus
-  (progn
-    (when (< (d3d-file-size f) n)
-      (unless (zerop (d3d-file-buf f)) (funcall (%rt "W32-FREE") (d3d-file-buf f) (d3d-file-size f)))
-      (setf (d3d-file-size f) n (d3d-file-buf f) (funcall (%rt "W32-ALLOC") n)))
-    (funcall (%rt "%SYS-LSEEK") (d3d-file-fd f) offset 0)
-    (let ((done 0))
-      (loop while (< done n)
-            do (let ((got (funcall (%rt "%SYS-READ-RAW") (d3d-file-fd f) (+ (d3d-file-buf f) done)
-                                   (min (- n done) (* 16 1024 1024)))))
-                 (when (< got 1) (error "the model file ended early (at ~D)" (+ offset done)))
-                 (incf done got))))
-    (list :address (d3d-file-buf f) n))
-  #-modus
-  (let ((v (make-array n :element-type '(unsigned-byte 8))))
-    (file-position (d3d-file-stream f) offset)
-    (read-sequence v (d3d-file-stream f))
-    v))
+  "N bytes of the file at OFFSET as kiln-gpu data: (:address A N) where a system reads them, else a byte vector."
+  (cond ((d3d-file-stream f)
+         (let ((v (make-array n :element-type '(unsigned-byte 8))))
+           (file-position (d3d-file-stream f) offset)
+           (unless (= n (read-sequence v (d3d-file-stream f))) (error "the model file ended early (after ~D)" offset))
+           v))
+        (t (when (< (d3d-file-size f) n)
+             (unless (zerop (d3d-file-buf f)) (funcall (%rt "W32-FREE") (d3d-file-buf f) (d3d-file-size f)))
+             (setf (d3d-file-size f) n (d3d-file-buf f) (funcall (%rt "W32-ALLOC") n)))
+           (funcall (%rt "%SYS-LSEEK") (d3d-file-fd f) offset 0)
+           (let ((done 0))
+             (loop while (< done n)
+                   do (let ((got (funcall (%rt "%SYS-READ-RAW") (d3d-file-fd f) (+ (d3d-file-buf f) done)
+                                          (min (- n done) (* 16 1024 1024)))))
+                        (when (< got 1) (error "the model file ended early (at ~D)" (+ offset done)))
+                        (incf done got))))
+           (list :address (d3d-file-buf f) n))))
 
 (defun upload-dmat (dm f g)
   "GMAT G to the GPU, a chunk of rows at a time: the file's blocks copied up, then split there (REPACK_Q8) into
@@ -197,7 +204,7 @@
           do (let ((w (%u32 x)))
                (setf (aref c o) (ldb (byte 8 0) w) (aref c (+ o 1)) (ldb (byte 8 8) w)
                      (aref c (+ o 2)) (ldb (byte 8 16) w) (aref c (+ o 3)) (ldb (byte 8 24) w))))
-    (kiln-gpu:gpu-constants pass c 0))
+    (kiln-gpu:gpu-constants pass c *d3d-constants*))
   (kiln-gpu:gpu-dispatch pass gx gy))
 
 (defun d3d-norm (pass dm st x w out n eps &key (groups 1) (offset 0))
@@ -220,7 +227,7 @@
                    (min groups 32768) (ceiling groups 32768)))
             (run pass dm st "matmul_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
                  (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0 (dmat-rows dw) tokens)
-                 (ceiling n 16) (ceiling tokens 8)))))))
+                 (ceiling n 16) (ceiling tokens *d3d-tokens*)))))))
 
 (defun d3d-embed (pass dm st w token offset)
   (let ((dw (dmat-of dm w)))
