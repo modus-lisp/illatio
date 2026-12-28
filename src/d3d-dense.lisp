@@ -93,29 +93,31 @@
                         (incf done got))))
            (list :address (d3d-file-buf f) n))))
 
-(defun upload-dmat (dm f g)
-  "GMAT G to the GPU, a chunk of rows at a time: the file's blocks copied up, then split there (REPACK_Q8) into
-   aligned int8s and float scales."
+(defun dmat-uploads (dm f g)
+  "What copies GMAT G to the GPU, a chunk of rows at a time: a function for each chunk, answering its bytes in the file.
+   The file's blocks are copied up, then split there (REPACK_Q8) into aligned int8s and float scales."
   (unless (eq (gmat-type g) :q8_0)
     (error "the Direct3D path multiplies Q8_0; ~A is ~A" (gmat-name g) (gmat-type g)))
   (let* ((rb (gmat-row-bytes g)) (rows (gmat-rows g)) (cols (gmat-cols g))
          (per (min rows (* 32 (max 1 (floor *d3d-chunk-bytes* (* 32 rb))))))
-         (blocks (* 4 (ceiling cols 128))))               ; the Lisp kernels' tiles: whole ones of 32 rows by 4 blocks
-    (%make-dmat :name (gmat-name g) :rows rows :cols cols
-                :chunks (loop for r0 from 0 below rows by per
-                              for n = (min per (- rows r0))
-                              for nb = (* n (floor cols 32))
-                              collect (let ((raw (kiln-gpu:gpu-storage (d3d-bytes f (+ (gmat-offset g) (* r0 rb))
-                                                                                  (* n rb))))
-                                            (qs (kiln-gpu:gpu-storage (* 32 (ceiling n 32) 32 blocks)))
-                                            (d (kiln-gpu:gpu-storage (* 4 (ceiling n 32) 32 blocks))))
-                                        (unless (and raw qs d) (error "no GPU buffer for ~A" (gmat-name g)))
-                                        (let ((groups (ceiling nb 64)))
-                                          (kiln-gpu:with-gpu-compute (p)
-                                            (run p dm nil "repack_q8" (list raw qs d) (list nb (floor cols 32))
-                                                 (min groups 32768) (ceiling groups 32768))))
-                                        (kiln-gpu:gpu-free raw)
-                                        (list qs d r0 n))))))
+         (blocks (* 4 (ceiling cols 128)))                ; the Lisp kernels' tiles: whole ones of 32 rows by 4 blocks
+         (w (%make-dmat :name (gmat-name g) :rows rows :cols cols :chunks nil)))
+    (setf (gethash (gmat-offset g) (dmodel-mats dm)) w)
+    (flet ((upload (r0 n)
+             (let ((raw (kiln-gpu:gpu-storage (d3d-bytes f (+ (gmat-offset g) (* r0 rb)) (* n rb))))
+                   (qs (kiln-gpu:gpu-storage (* 32 (ceiling n 32) 32 blocks)))
+                   (d (kiln-gpu:gpu-storage (* 4 (ceiling n 32) 32 blocks)))
+                   (nb (* n (floor cols 32))))
+               (unless (and raw qs d) (error "no GPU buffer for ~A" (gmat-name g)))
+               (let ((groups (ceiling nb 64)))
+                 (kiln-gpu:with-gpu-compute (p)
+                   (run p dm nil "repack_q8" (list raw qs d) (list nb (floor cols 32))
+                        (min groups 32768) (ceiling groups 32768))))
+               (kiln-gpu:gpu-free raw)
+               (setf (dmat-chunks w) (append (dmat-chunks w) (list (list qs d r0 n))))
+               (* n rb))))
+      (loop for r0 from 0 below rows by per
+            collect (let ((r0 r0) (n (min per (- rows r0)))) (lambda () (upload r0 n)))))))
 
 (defun model-gmats (m)
   (remove-duplicates
@@ -125,31 +127,38 @@
                                          (layer-wgate l) (layer-wup l) (layer-wdown l)))))
    :key #'gmat-offset))
 
-(defun load-model-d3d (path &key (progress 'identity))
-  "The model at PATH run by Direct3D: its metadata, tokenizer and small vectors read as usual, its matrices copied
-   to the GPU.  PROGRESS is called with the part of them that is there, 0 to 1."
-  (let ((m (let ((*matrices-in-file* t)) (load-model path :threads 1))))
+(defun loading-model-d3d (path)
+  "The model at PATH run by Direct3D: its metadata, tokenizer and small vectors read as usual, its matrices still to be
+   copied to the GPU.  A function that copies some (*D3D-CHUNK-BYTES*, as it is now) each time it is called and answers
+   how much is there, 0 to 1, and in the end the model."
+  (let ((m (let ((*matrices-in-file* t)) (load-model path :threads 1))) (dm (%make-dmodel)))
     (unless (member (model-arch m) '("qwen2" "qwen3" "llama") :test #'equal)
       (error "the Direct3D path runs qwen2, qwen3 and llama models; this is ~A" (model-arch m)))
-    (let ((dm (%make-dmodel)) (f (d3d-open path)))
-      (dolist (k '("repack_q8" "embed_q8" "rmsnorm" "quantize_q8" "matmul_q8" "matvec_q8" "rope_store" "attention" "swiglu"
-                   "add"))
-        (d3d-kernel dm k))
-      (unwind-protect
-           (loop with all = (model-gmats m) for g in all
-                 sum (* (gmat-rows g) (gmat-row-bytes g)) into done
-                 do (setf (gethash (gmat-offset g) (dmodel-mats dm)) (upload-dmat dm f g))
-                    (funcall progress (/ done (float (loop for g in all sum (* (gmat-rows g) (gmat-row-bytes g)))))))
-        (d3d-close f))
-      (flet ((vec (v) (when v
-                        (or (gethash v (dmodel-vecs dm))
-                            (setf (gethash v (dmodel-vecs dm)) (kiln-gpu:gpu-storage v))))))
-        (vec (model-output-norm m))
-        (loop for l across (model-layers m)
-              do (mapc #'vec (list (layer-attn-norm l) (layer-ffn-norm l) (layer-q-norm l) (layer-k-norm l)
-                                   (layer-bq l) (layer-bk l) (layer-bv l)))))
-      (setf (model-d3d m) dm)
-      m)))
+    (dolist (k '("repack_q8" "embed_q8" "rmsnorm" "quantize_q8" "matmul_q8" "matvec_q8" "rope_store" "attention" "swiglu"
+                 "add"))
+      (d3d-kernel dm k))
+    (flet ((vec (v) (when v
+                      (or (gethash v (dmodel-vecs dm))
+                          (setf (gethash v (dmodel-vecs dm)) (kiln-gpu:gpu-storage v))))))
+      (vec (model-output-norm m))
+      (loop for l across (model-layers m)
+            do (mapc #'vec (list (layer-attn-norm l) (layer-ffn-norm l) (layer-q-norm l) (layer-k-norm l)
+                                 (layer-bq l) (layer-bk l) (layer-bv l)))))
+    (let* ((mats (model-gmats m)) (f (d3d-open path)) (done 0)
+           (all (loop for g in mats sum (* (gmat-rows g) (gmat-row-bytes g))))
+           (left (loop for g in mats append (dmat-uploads dm f g))))
+      (lambda ()
+        (when left
+          (let ((ok nil))
+            (unwind-protect (progn (incf done (funcall (pop left))) (setq ok t))
+              (unless (and ok left) (d3d-close f)))))
+        (cond (left (/ done (float all 1f0)))
+              (t (setf (model-d3d m) dm) m))))))
+
+(defun load-model-d3d (path)
+  "The model at PATH run by Direct3D, its matrices on the GPU."
+  (loop with step = (loading-model-d3d path)
+        for m = (funcall step) unless (realp m) return m))
 
 (defun dmat-of (dm g) (or (gethash (gmat-offset g) (dmodel-mats dm)) (error "~A is not on the GPU" (gmat-name g))))
 (defun dvec-of (dm v) (and v (or (gethash v (dmodel-vecs dm)) (error "a vector is not on the GPU"))))
@@ -243,9 +252,9 @@
 
 ;;; --- a pass: a token, or a chunk of a prompt ----------------------------------------------------------------------
 
-(defun d3d-pass (ctx tokens logits)
-  "TOKENS (at most *D3D-BATCH*) at the next positions, in one compute pass; the last one's logits read back into
-   the context when LOGITS.  A token's arithmetic is the same however many share its pass."
+(defun d3d-start (ctx tokens logits)
+  "TOKENS (at most *D3D-BATCH*) at the next positions, in one compute pass, the last one's logits made when LOGITS: the
+   buffer they will be in.  A token's arithmetic is the same however many share its pass."
   (let* ((m (context-model ctx)) (dm (model-d3d m)) (st (d3d-state ctx))
          (pos (context-pos ctx)) (nt (length tokens)) (eps (model-eps m))
          (d (model-d m)) (f (model-ffn m)) (hd (model-head-dim m))
@@ -294,7 +303,12 @@
         (d3d-quantize p dm st (dctx-h st) d :offset (* (1- nt) d))
         (d3d-matmul p dm st (model-output m) (dctx-logits st) 1)))
     (incf (context-pos ctx) nt)
-    (when logits (kiln-gpu:gpu-read (dctx-logits st) (context-logits ctx)))
+    (dctx-logits st)))
+
+(defun d3d-pass (ctx tokens logits)
+  "D3D-START's work done, the logits read back into the context when LOGITS."
+  (let ((out (d3d-start ctx tokens logits)))
+    (when logits (kiln-gpu:gpu-read out (context-logits ctx)))
     ctx))
 
 (defun d3d-forward (ctx token logits) (d3d-pass ctx (list token) logits))
