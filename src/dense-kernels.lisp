@@ -84,14 +84,16 @@
     (flet ((one (w mask off) (- (as-float (either-bits (both-bits w mask) #x4B000000)) (cl:+ 8388608.0 off))))
       (list (one word #xFF 128.0) (one word #xFF00 32768.0) (one high #xFF 128.0) (one high #xFF00 32768.0)))))
 
-(defun product-q8 ()
-  "Four threads for four rows, each a quarter of their blocks; 64 rows a group, a token a column of groups."
-  (let* ((i (thread)) (lane (both-bits i 3)) (token (group 1)) (rows (constant 0)) (blocks (constant 1)) (flags (constant 2))
-         (row (+ (* 64 (group)) (- i lane))))
+(defun product-q8 (rows-a-group parts)
+  "ROWS-A-GROUP (32 or 64) rows a group, a token a column of groups.  A thread has four rows, and of their blocks one of
+every four times PARTS (a power of two): most of the time a thread waits for memory, and a matrix of few rows has work
+for the threads the card holds only when a row is many threads'."
+  (let* ((i (thread)) (threads (cl:* rows-a-group parts)) (lane (both-bits i 3)) (token (group 1)) (rows (constant 0)) (blocks (constant 1)) (flags (constant 2))
+         (own (both-bits i (cl:- rows-a-group 4))) (part (shift-right i (cl:1- (integer-length rows-a-group)))) (row (+ (* rows-a-group (group)) own)) (first (+ (* 4 part) lane)))
     (destructuring-bind (w scales) (tiled blocks row lane 0)
-      (let ((sums (repeat (choose (< row rows) (rounds blocks lane 4) 0) '(0.0 0.0 0.0 0.0)
+      (let ((sums (repeat (choose (< row rows) (rounds blocks first (cl:* 4 parts)) 0) '(0.0 0.0 0.0 0.0)
                           (lambda (k &rest sums)
-                            (let* ((at (+ (* token blocks) lane (* 4 k))) (scale (fetch 3 at))
+                            (let* ((at (+ (* token blocks) first (* (cl:* 4 parts) k))) (scale (fetch 3 at)) (k (+ part (* parts k)))
                                    ;; a block is 32 numbers, taken in two halves: so many registers there are
                                    (alls (repeat 2 '(0.0 0.0 0.0 0.0)
                                                  (lambda (half &rest alls)
@@ -103,15 +105,18 @@
                                                                          do (loop for w in (bytes-as-floats word) for x in x do (setq all (+ all (* w x))))
                                                                          finally (return all))))))))
                               (loop for sum in sums for all in alls for s in (fetch-four 1 (+ scales (* 128 k))) collect (+ sum (* all (* s scale)))))))))
-        (loop for sum in sums for r from 0 do (keep (+ i (cl:* 64 r)) sum))))
-    (barrier 256)
-    (let* ((mine (+ row lane)) (to (+ (constant 3) mine)) (out (+ (* token (constant 4)) to)) (from (* 64 lane)))
-      (only-when (< mine rows))
-      ;; thread LANE of the four adds up the four quarters of row LANE
-      (let ((y (flet ((quarter (q) (kept (+ (- i lane) q from)))) (+ (+ (quarter 0) (quarter 1)) (+ (quarter 2) (quarter 3))))))
+        (loop for sum in sums for r from 0 do (keep (+ i (cl:* threads r)) sum))))
+    (barrier (cl:* 4 threads))
+    (let* ((mine (+ row lane)) (to (+ (constant 3) mine)) (out (+ (* token (constant 4)) to)) (from (+ own (* threads lane))))
+      (only-when (both (< i rows-a-group) (< mine rows)))
+      ;; each of the first threads adds up the parts of one row
+      (let ((y (flet ((four (k) (flet ((lane (l) (kept (+ from (* rows-a-group k) l)))) (+ (+ (lane 0) (lane 1)) (+ (lane 2) (lane 3))))))
+                 (if (cl:= parts 1) (four 0) (first (repeat parts '(0.0) (lambda (k y) (list (+ y (four k))))))))))
         (setq y (when-set (is (both-bits flags 1) 1) y (lambda (y) (+ y (fetch 5 to))))
               y (when-set (is (both-bits flags 2) 2) y (lambda (y) (+ y (fetch 4 out)))))
         (store 4 out y)))))
+(defun tall-product-q8 () (product-q8 64 1))
+(defun narrow-product-q8 () (product-q8 64 4))      ; 3 times as fast for 896 rows of 4864, 1.2 times slower for 4864 of 896
 
 (defun rope-store ()
   "A group a head of a token, the queries' before the keys'."
@@ -132,26 +137,34 @@
                 (lambda (r) (turn r (list 1 k) (list 3 to) (lambda (a b) (list (list 4 (+ to a) (fetch 2 (+ k a))) (list 4 (+ to b) (fetch 2 (+ k b))))))))))))
 
 (defun attention ()
-  "A group a query head of a token, which sees the tokens before it and itself."
+  "A group a query head of a token, which sees the tokens before it and itself.  Up to 256 numbers a head."
   (let* ((i (thread)) (hd (constant 0)) (h (group)) (n (+ (constant 3) (group 1))) (row (* (constant 2) hd)) (head (+ (* (group 1) (* (constant 1) (constant 2))) h))
-         (q (* head hd)) (scores (* head (constant 4))) (rounds (rounds n i 64))
+         (q (* head hd)) (scores (* head (constant 4))) (rounds (rounds n i 256)) (fours (shift-right hd 2))
          (k (* hd (first (repeat (constant 2) '(0) (lambda (g mine) (list (choose (>= h (* (+ g 1) (constant 1))) (+ g 1) mine))))))))       ; H over the heads a key head
     (keep i (first (repeat rounds '(-3.4e38)
                            (lambda (r most)
-                             (let* ((p (+ i (* 64 r)))
-                                    (s (* (uniform 1 5) (first (repeat hd '(0.0) (lambda (j s) (list (+ s (* (fetch 1 (+ (* p row) k j)) (fetch 0 (+ q j)))))))))))
+                             (let* ((p (+ i (* 256 r))) (key (+ (* p row) k))
+                                    (s (* (uniform 1 5) (first (repeat fours '(0.0) (lambda (j s) (list (+ s (dot (fetch-four 1 (+ key (* 4 j))) (fetch-four 0 (+ q (* 4 j))))))))))))
                                (store 4 (+ scores p) s)
                                (list (max most s)))))))
-    (let ((most (halve 64 #'max)))
-      (keep (+ 64 i) (first (repeat rounds '(0.0)
-                                    (lambda (r sum) (let* ((p (+ scores i (* 64 r))) (e (exponential (- (fetch 4 p) most)))) (store 4 p e) (list (+ sum e))))))))
-    (barrier 128)
-    (keep i (kept (+ 64 i)))
-    (let ((by (/ 1.0 (halve 64 #'+))))
-      (repeat (rounds hd i 64) '()
-              (lambda (r)
-                (let* ((j (+ i (* 64 r))) (a (first (repeat n '(0.0) (lambda (p a) (list (+ a (* (fetch 4 (+ scores p)) (fetch 2 (+ (* p row) k j))))))))))
-                  (store 3 (+ q j) (* a by)) nil))))))
+    (let ((most (halve 256 #'max)))
+      (keep (+ 256 i) (first (repeat rounds '(0.0)
+                                     (lambda (r sum) (let* ((p (+ scores i (* 256 r))) (e (exponential (- (fetch 4 p) most)))) (store 4 p e) (list (+ sum e))))))))
+    (barrier 512)
+    (keep i (kept (+ 256 i)))
+    ;; the values' sums, four numbers of the head a thread: as often as the group has threads for all of them, that often
+    ;; the tokens are parted
+    (flet ((over (a b) (to-integer (/ (+ (to-float a) 0.5) (to-float b)))))
+      (let* ((by (/ 1.0 (halve 256 #'+))) (parts (over 256 fours)) (part (over i fours)) (four (- i (* part fours)))
+             (sums (repeat (choose (< part parts) (over (+ (- n part) (- parts 1)) parts) 0) '(0.0 0.0 0.0 0.0)
+                           (lambda (r &rest sums)
+                             (let* ((p (+ part (* parts r))) (e (fetch 4 (+ scores p))))
+                               (loop for sum in sums for v in (fetch-four 2 (+ (* p row) k (* 4 four))) collect (+ sum (* e v))))))))
+        (loop for sum in sums for j from 0 do (keep (+ i (cl:+ 512 (cl:* 256 j))) sum))
+        (barrier 1536)
+        (only-when (< i hd))
+        (let ((from (+ 512 (shift-right i 2) (* 256 (both-bits i 3)))))
+          (store 3 (+ q i) (* by (first (repeat parts '(0.0) (lambda (part sum) (list (+ sum (kept (+ from (* part fours)))))))))))))))
 
 (defun swiglu ()
   (let ((i (place 64)))
@@ -165,5 +178,5 @@
 
 (defparameter *dense-kernels*
   '(("repack_q8" (64 1 1) . repack-q8) ("embed_q8" (64 1 1) . embed-q8) ("rmsnorm" (256 1 1) . rmsnorm) ("quantize_q8" (64 1 1) . quantize-q8)
-    ("matmul_q8" (64 1 1) . product-q8) ("matvec_q8" (64 1 1) . product-q8) ("rope_store" (64 1 1) . rope-store) ("attention" (64 1 1) . attention)
+    ("matmul_q8" (64 1 1) . tall-product-q8) ("matvec_q8" (64 1 1) . tall-product-q8) ("narrow_q8" (256 1 1) . narrow-product-q8) ("rope_store" (64 1 1) . rope-store) ("attention" (256 1 1) . attention)
     ("swiglu" (64 1 1) . swiglu) ("add" (64 1 1) . add)))

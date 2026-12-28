@@ -30,6 +30,7 @@
 (defvar *d3d-constants* 0 "Where the kernels have their constants.")
 (defvar *d3d-tokens* 8 "The tokens a column of MATMUL_Q8's groups takes.")
 (defvar *d3d-rows* 16 "The rows a group of MATMUL_Q8 or MATVEC_Q8 takes.")
+(defvar *d3d-narrow* 0 "Up to so many rows NARROW_Q8 multiplies a matrix instead, for one token or many.")
 
 (defun d3d-source-path () (asdf:system-relative-pathname "illatio" "src/d3d/dense.hlsl"))
 
@@ -37,7 +38,7 @@
   (or *d3d-shader*
       (setf *d3d-shader*
             (let ((lisp (and (eq (kiln-gpu:gpu-language) :lisp) (find-symbol "*DENSE-KERNELS*" "ILLATIO-KERNELS"))))
-              (cond (lisp (setf *d3d-constants* 1 *d3d-tokens* 1 *d3d-rows* 64) (symbol-value lisp))
+              (cond (lisp (setf *d3d-constants* 1 *d3d-tokens* 1 *d3d-rows* 64 *d3d-narrow* 1024) (symbol-value lisp))
                     (t (kiln-gpu:gpu-shader
                         (with-open-file (s (d3d-source-path))
                           (let ((text (make-string (file-length s)))) (subseq text 0 (read-sequence text s)))))))))))
@@ -135,8 +136,9 @@
   (let ((m (let ((*matrices-in-file* t)) (load-model path :threads 1))) (dm (%make-dmodel)))
     (unless (member (model-arch m) '("qwen2" "qwen3" "llama") :test #'equal)
       (error "the Direct3D path runs qwen2, qwen3 and llama models; this is ~A" (model-arch m)))
-    (dolist (k '("repack_q8" "embed_q8" "rmsnorm" "quantize_q8" "matmul_q8" "matvec_q8" "rope_store" "attention" "swiglu"
-                 "add"))
+    (d3d-shader)
+    (dolist (k (list* "repack_q8" "embed_q8" "rmsnorm" "quantize_q8" "matmul_q8" "matvec_q8" "rope_store" "attention"
+                      "swiglu" "add" (when (plusp *d3d-narrow*) '("narrow_q8"))))
       (d3d-kernel dm k))
     (flet ((vec (v) (when v
                       (or (gethash v (dmodel-vecs dm))
@@ -232,15 +234,15 @@
 
 (defun d3d-matmul (pass dm st w y tokens &key bias add)
   "Y = W X for TOKENS tokens' activations D3D-QUANTIZE left, a row of Y each (+ BIAS, + Y's own when ADD)."
-  (let ((dw (dmat-of dm w)) (b (dvec-of dm bias)))
+  (let* ((dw (dmat-of dm w)) (b (dvec-of dm bias)) (narrow (<= (dmat-rows dw) *d3d-narrow*)))
     (dolist (c (dmat-chunks dw))
       (destructuring-bind (qs d r0 n) c
-        (if (= tokens 1)
+        (if (and (= tokens 1) (not narrow))
             (let ((groups (ceiling n *d3d-rows*)))
               (run pass dm st "matvec_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
                    (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0)
                    (min groups 32768) (ceiling groups 32768)))
-            (run pass dm st "matmul_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
+            (run pass dm st (if narrow "narrow_q8" "matmul_q8") (list qs d (dctx-xq st) (dctx-xs st) y b)
                  (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0 (dmat-rows dw) tokens)
                  (ceiling n *d3d-rows*) (ceiling tokens *d3d-tokens*)))))))
 

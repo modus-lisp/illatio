@@ -72,7 +72,7 @@
                                                                          (* (aref dw (+ (* r blocks) b)) (aref dv (+ (* j blocks) b))))))
                                               (if (logbitp 0 flags) (aref bias (+ first r)) 0.0) (if (logbitp 1 flags) (aref o to) 0.0)))))))
                              bias)))))
-           (list :several (product 0 2 "matmul_q8") (product 3 2 "matmul_q8") (product 1 1 "matvec_q8") (product 2 1 "matvec_q8"))))
+           (list :several (product 0 2 "matmul_q8") (product 3 2 "matmul_q8") (product 1 1 "matvec_q8") (product 2 1 "matvec_q8") (product 3 2 "narrow_q8") (product 0 1 "narrow_q8"))))
        (let ((hd 12) (nq 4) (nk 2) (at 1) (tokens 2))
          (flet ((turned (neox)
                   (let* ((kd (* nk hd)) (q (floats (* tokens nq hd))) (k (floats (* tokens kd))) (v (floats (* tokens kd))) (kc (zeros (* 4 kd))) (vc (zeros (* 4 kd)))
@@ -99,7 +99,7 @@
                (replace end e :start1 so)
                (dotimes (i hd) (setf (aref out (+ o i)) (* by (sum n (lambda (p) (* (aref e p) (aref vc (+ (* p kd) ko i)))))))))))
          (one "attention" (list nh tokens 1) (list hd each nk before context scale) (list q kc vc (zeros (length out)) scores) (list q kc vc out end)))))
-         (list :several (heads 69) (heads 1)))
+         (list :several (heads 69) (heads 1) (heads 64) (heads 33)))
        (let* ((n 100) (a (floats 110)) (b (floats 110)))
          (list :several
                (one "swiglu" '(2 1 1) (list n) (list a b) (list (made 110 (lambda (i) (let ((x (aref a i))) (if (< i n) (* (/ x (+ 1.0 (exp (- x)))) (aref b i)) x)))) b))
