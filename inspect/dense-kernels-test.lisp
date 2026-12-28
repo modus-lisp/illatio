@@ -88,7 +88,8 @@
                         (replace vc2 v :start1 (* (+ at tok) kd) :start2 (* tok kd) :end2 (* (+ tok 1) kd))))
                     (one "rope_store" (list (+ nq nk) tokens 1) (list hd nq nk at (if neox 1 0)) (list q k v kc vc table) (list q2 k v kc2 vc2 table)))))
            (list :several (turned nil) (turned t))))
-       (let* ((hd 8) (each 2) (nk 2) (nh (* each nk)) (before 69) (tokens 2) (context 80) (kd (* nk hd)) (scale 0.05)
+       (flet ((heads (before)                               ; BEFORE tokens: many, or fewer than there are threads
+       (let* ((hd 8) (each 2) (nk 2) (nh (* each nk)) (tokens 2) (context 80) (kd (* nk hd)) (scale 0.05)
               (q (floats (* tokens nh hd))) (kc (floats (* context kd))) (vc (floats (* context kd))) (out (zeros (* tokens nh hd))) (scores (zeros (* tokens nh context))) (end (copy-seq scores)))
          (dotimes (tok tokens)
            (dotimes (h nh)
@@ -97,7 +98,8 @@
                     (e (map 'vector (lambda (s) (exp (- s most))) s)) (by (/ 1.0 (reduce #'+ e))))
                (replace end e :start1 so)
                (dotimes (i hd) (setf (aref out (+ o i)) (* by (sum n (lambda (p) (* (aref e p) (aref vc (+ (* p kd) ko i)))))))))))
-         (one "attention" (list nh tokens 1) (list hd each nk before context scale) (list q kc vc (zeros (length out)) scores) (list q kc vc out end)))
+         (one "attention" (list nh tokens 1) (list hd each nk before context scale) (list q kc vc (zeros (length out)) scores) (list q kc vc out end)))))
+         (list :several (heads 69) (heads 1)))
        (let* ((n 100) (a (floats 110)) (b (floats 110)))
          (list :several
                (one "swiglu" '(2 1 1) (list n) (list a b) (list (made 110 (lambda (i) (let ((x (aref a i))) (if (< i n) (* (/ x (+ 1.0 (exp (- x)))) (aref b i)) x)))) b))
