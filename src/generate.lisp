@@ -33,7 +33,7 @@
     (if (<= temp 0)
         (argmax logits)
         (let* ((k (min (sampler-top-k sampler) (length logits)))
-               (cands (mapcar #'car (top-logprobs logits k)))
+               (cands (coerce (best-tokens logits k) 'list))
                (mx (aref logits (first cands)))
                ;; probabilities at temperature 1 decide what survives top-p
                ;; and min-p; temperature only reshapes the survivors

@@ -11,7 +11,7 @@
    ;; text <-> tokens
    #:tokenize #:detokenize
    ;; running it
-   #:forward #:eval-tokens #:top-logprobs
+   #:forward #:eval-tokens #:top-logprobs #:best-tokens
    #:make-sampler #:sample #:generate #:complete
    ;; chat completions (system illatio/openai)
    #:make-engine #:engine #:engine-model #:engine-context

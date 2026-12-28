@@ -527,31 +527,46 @@
                  do (forward ctx tok)))
       (unless ctx-p (free-context ctx)))))
 
+;; its own function, calling nothing: some compilers box a float held across a call
+(defun %best-into (logits ids vals)
+  "The most likely tokens of LOGITS, best first: their numbers into IDS and scores into VALS, which hold as many as are
+   wanted.  One pass: a token costs one compare unless it beats the last one held."
+  (declare (type f32vec logits vals) (type (simple-array fixnum (*)) ids) (optimize speed))
+  (let ((last (1- (length vals))) (n (length logits)))
+    (declare (type fixnum last n))
+    (dotimes (i n ids)
+      (declare (type fixnum i))
+      (when (> (aref logits i) (aref vals last))
+        ;; insert, shifting the smaller ones down
+        (let ((j last))
+          (declare (type fixnum j))
+          (loop while (and (> j 0) (> (aref logits i) (aref vals (1- j))))
+                do (setf (aref vals j) (aref vals (1- j)) (aref ids j) (aref ids (1- j)))
+                   (decf j))
+          (setf (aref vals j) (aref logits i) (aref ids j) i))))))
+
+(defun best-tokens (logits k)
+  "The numbers of the K most likely tokens, most likely first, and their scores: two vectors."
+  (declare (type f32vec logits) (type fixnum k))
+  (let* ((k (min k (length logits)))
+         (ids (make-array k :element-type 'fixnum :initial-element 0))
+         (vals (make-array k :element-type 'single-float :initial-element most-negative-single-float)))
+    (when (plusp k) (%best-into logits ids vals))
+    (values ids vals)))
+
 (defun top-logprobs (logits k)
   "The K most likely tokens as (id . logprob), most likely first.  The
    normaliser is summed in double, like everything else that reduces a
-   whole vocabulary.  One pass over the logits with the best K kept sorted in
-   a small array: a candidate costs one compare unless it beats the K-th."
+   whole vocabulary."
   (declare (type f32vec logits) (type fixnum k))
-  (let* ((n (length logits))
-         (k (min k n))
-         (ids (make-array k :element-type 'fixnum :initial-element 0))
-         (vals (make-array k :element-type 'single-float :initial-element most-negative-single-float))
-         (mx (reduce #'max logits))
-         (z 0d0))
-    (declare (type double-float z))
-    (dotimes (i n)
-      (let ((x (aref logits i)))
-        (setq z (+ z (exp (coerce (- x mx) 'double-float))))
-        (when (> x (aref vals (1- k)))
-          ;; insert, shifting the smaller ones down
-          (let ((j (1- k)))
-            (loop while (and (> j 0) (> x (aref vals (1- j))))
-                  do (setf (aref vals j) (aref vals (1- j)) (aref ids j) (aref ids (1- j)))
-                     (decf j))
-            (setf (aref vals j) x (aref ids j) i)))))
-    (let ((lz (log z)))
-      (loop for j below k collect (cons (aref ids j) (- (aref vals j) mx lz))))))
+  (multiple-value-bind (ids vals) (best-tokens logits k)
+    (declare (type f32vec vals))
+    (let ((mx (reduce #'max logits)) (z 0d0))
+      (declare (type double-float z))
+      (dotimes (i (length logits))
+        (setq z (+ z (exp (coerce (- (aref logits i) mx) 'double-float)))))
+      (let ((lz (log z)))
+        (loop for id across ids for val across vals collect (cons id (- val mx lz)))))))
 
 (defun replace-model-pool (into from threads)
   "Make INTO share FROM's weights but run on a fresh pool of THREADS."

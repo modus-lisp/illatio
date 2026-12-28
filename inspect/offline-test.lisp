@@ -262,6 +262,12 @@
       (check (and (equal (mapcar #'car tl) '(1 3))
                   (< (abs (- (cdr (first tl)) (- 3d0 z))) 1d-5))
              "top-logprobs: the best first, log-probabilities normalized"))
+    (let* ((r (sb-ext:seed-random-state 7))
+           (many (make-array 5000 :element-type 'single-float
+                                  :initial-contents (loop repeat 5000 collect (/ (float (- (random 900 r) 450) 1f0) 16))))
+           (sorted (stable-sort (loop for i below 5000 collect i) #'> :key (lambda (i) (aref many i)))))
+      (check (equal (coerce (i:best-tokens many 40) 'list) (subseq sorted 0 40))
+             "best-tokens: as a stable sort puts them, equal scores by number"))
     (let* ((s (i:make-sampler :temperature 1 :top-k 2 :top-p 1 :min-p 0 :seed 1))
            (draws (loop repeat 2000 collect (i:sample s logits))))
       (check (and (subsetp draws '(1 3))
