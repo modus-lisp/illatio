@@ -255,6 +255,8 @@
 
 ;;; --- a pass: a token, or a chunk of a prompt ----------------------------------------------------------------------
 
+(defvar *d3d-starts* '(3 9) "The layers before which what a token's pass has so far is submitted.")
+
 (defun d3d-start (ctx tokens logits)
   "TOKENS (at most *D3D-BATCH*) at the next positions, in one compute pass, the last one's logits made when LOGITS: the
    buffer they will be in.  A token's arithmetic is the same however many share its pass."
@@ -274,7 +276,9 @@
       (loop for tok in tokens for j from 0 do (d3d-embed p dm st (model-token-embd m) tok (* j d)))
       (loop for li below (model-n-layer m)
             for l = (svref (model-layers m) li)
-            do (d3d-norm p dm st (dctx-x st) (layer-attn-norm l) (dctx-h st) d eps :groups nt)
+            do (when (and (= nt 1) (member li *d3d-starts*)) ; a token's first layers run while the others are recorded
+                 (kiln-gpu:gpu-compute-end p) (setq p (kiln-gpu:gpu-compute-begin)))
+               (d3d-norm p dm st (dctx-x st) (layer-attn-norm l) (dctx-h st) d eps :groups nt)
                (d3d-quantize p dm st (dctx-h st) (* nt d))
                (d3d-matmul p dm st (layer-wq l) (dctx-q st) nt :bias (layer-bq l))
                (d3d-matmul p dm st (layer-wk l) (dctx-k st) nt :bias (layer-bk l))
