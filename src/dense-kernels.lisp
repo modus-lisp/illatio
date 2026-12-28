@@ -2,6 +2,7 @@
 ;;;; language is Lisp: a Kepler card under Modus.  D3D-DENSE.LISP runs either.
 ;;;;
 ;;;; The buffers and the constants are dense.hlsl's, kernel by kernel, and so is the arithmetic; the constants are at 1.
+;;;; Only a matrix lies otherwise in its buffers (TILED).
 ;;;; One kernel multiplies for one token and for many: a token a column of groups.  What the HLSL leaves out by an IF is
 ;;;; a REPEAT of no rounds here: both arms of a CHOOSE are worked out, and a buffer not bound must not be read.
 
@@ -28,22 +29,35 @@
           do (keep i (funcall how (kept i) (kept (both-bits (+ i k) (cl:- threads 1)))) (< i k)) (barrier threads))
     (kept 0)))
 
+;;; A matrix lies on the card in the order PRODUCT-Q8 reads it.  32 threads walk 32 rows, a thread four of them and
+;;; every fourth block; what the 32 read at once, 16 bytes each, is 512 bytes in a row, so that no thread waits for a
+;;; line of the card's small cache another set of rows has pushed out.  A tile is 32 rows: for every four blocks along
+;;; them, for each half of a block, for each of a thread's four rows, 16 bytes for each thread.  Of the scales likewise,
+;;; a thread's four rows' together.  Rows are made up to a multiple of 32, blocks to one of 4.
+(defun tiled (blocks row block half)
+  "Where the 16 bytes HALF of BLOCK in ROW are, and the block's scale: in words.  BLOCKS a row has."
+  (let* ((fours (shift-right (+ blocks 3) 2)) (tile (* (shift-right row 5) fours)) (four (+ tile (shift-right block 2)))
+         (thread (+ (both-bits row 28) (both-bits block 3))))
+    (list (+ (* 1024 four) (* 512 half) (* 128 (both-bits row 3)) (* 4 thread))
+          (+ (* 128 four) (* 4 thread) (both-bits row 3)))))
+
 (defun repack-q8 ()
-  "The file's blocks of 34 bytes (0) split into bytes (1) and scales (2)."
-  (let* ((b (+ (* 64 (+ (* 32768 (group 1)) (group))) (thread))) (from (* 34 b)))
+  "The file's blocks of 34 bytes (0) split into bytes (1) and scales (2), a matrix of rows of constant 1 blocks tiled."
+  (let* ((b (+ (* 64 (+ (* 32768 (group 1)) (group))) (thread))) (from (* 34 b)) (blocks (constant 1)))
     (only-when (< b (constant 0)))
     (flet ((four-bytes (at)
              (let ((w (shift-right at 2)) (s (* 8 (both-bits at 3))))
                (either-bits (shift-right (fetch-whole 0 w) s) (shift-left (shift-left (fetch-whole 0 (+ w 1)) 1) (- 31 s))))))
-      (let ((scale (from-half (both-bits (four-bytes from) #xFFFF))) (words (loop for j below 8 collect (four-bytes (+ from (cl:+ 2 (cl:* 4 j)))))))
-        (store 2 b scale)
-        (store 1 (* 8 b) words)))))
+      (let* ((scale (from-half (both-bits (four-bytes from) #xFFFF))) (words (loop for j below 8 collect (four-bytes (+ from (cl:+ 2 (cl:* 4 j))))))
+             (row (to-integer (/ (+ (to-float b) 0.5) (to-float blocks)))) (block (- b (* row blocks))))
+        (store 2 (second (tiled blocks row block 0)) scale)
+        (loop for half below 2 do (store 1 (first (tiled blocks row block half)) (subseq words (cl:* 4 half) (cl:+ 4 (cl:* 4 half)))))))))
 
 (defun embed-q8 ()
   (let* ((i (place 64)) (columns (constant 1)))
     (only-when (< i columns))
-    (let ((e (+ (* (constant 0) columns) i)))
-      (store 2 (+ (constant 2) i) (* (to-float (signed-byte-of (fetch-whole 0 (shift-right e 2)) (both-bits e 3))) (fetch 1 (shift-right e 5)))))))
+    (destructuring-bind (at scale) (tiled (shift-right columns 5) (constant 0) (shift-right i 5) (both-bits (shift-right i 4) 1))
+      (store 2 (+ (constant 2) i) (* (to-float (signed-byte-of (fetch-whole 0 (+ at (both-bits (shift-right i 2) 3))) (both-bits i 3))) (fetch 1 scale))))))
 
 (defun rmsnorm ()
   (let* ((i (thread)) (n (constant 0)) (from (+ (constant 3) (* (group) n))) (rounds (rounds n i 256)))
@@ -62,23 +76,42 @@
       (store 2 b (from-half (to-half d)))
       (store 1 (* 8 b) words))))
 
+(defun bytes-as-floats (word)
+  "The four signed bytes of WORD as floats, the second and the fourth 256 times too big: with a sign's bit turned a byte
+   is its value and 128, and in the lower end of a float's fraction a number.  Masks and additions, where taking the
+   bytes out and converting them would be the card's slow instructions."
+  (let* ((word (differing-bits word #x80808080)) (high (shift-right word 16)))
+    (flet ((one (w mask off) (- (as-float (either-bits (both-bits w mask) #x4B000000)) (cl:+ 8388608.0 off))))
+      (list (one word #xFF 128.0) (one word #xFF00 32768.0) (one high #xFF 128.0) (one high #xFF00 32768.0)))))
+
 (defun product-q8 ()
-  "Four threads a row, each a quarter of its blocks; sixteen rows a group, a token a column of groups."
-  (let* ((i (thread)) (row (+ (* 16 (group)) (shift-right i 2))) (lane (both-bits i 3)) (token (group 1))
-         (blocks (constant 1)) (there (< row (constant 0))) (flags (constant 2)))
-    (keep i (first (repeat (choose there (rounds blocks lane 4) 0) '(0.0)
-                           (lambda (k sum)
-                             (let* ((b (+ lane (* 4 k))) (w (+ (* row blocks) b)) (x (+ (* token blocks) b)))
-                               (list (+ sum (* (to-float (reduce #'+ (mapcan (lambda (w x) (loop for k below 4 collect (* (signed-byte-of w k) (signed-byte-of x k))))
-                                                                             (fetch-whole 0 (* 8 w) 8) (fetch-whole 2 (* 8 x) 8))))
-                                               (* (fetch 1 w) (fetch 3 x))))))))))
-    (barrier 64)
-    (only-when (both (is lane 0) there))
-    (let* ((to (+ (constant 3) row)) (out (+ (* token (constant 4)) to))
-           (y (+ (+ (kept i) (kept (+ i 1))) (+ (kept (+ i 2)) (kept (+ i 3))))))
-      (setq y (when-set (is (both-bits flags 1) 1) y (lambda (y) (+ y (fetch 5 to))))
-            y (when-set (is (both-bits flags 2) 2) y (lambda (y) (+ y (fetch 4 out)))))
-      (store 4 out y))))
+  "Four threads for four rows, each a quarter of their blocks; 64 rows a group, a token a column of groups."
+  (let* ((i (thread)) (lane (both-bits i 3)) (token (group 1)) (rows (constant 0)) (blocks (constant 1)) (flags (constant 2))
+         (row (+ (* 64 (group)) (- i lane))))
+    (destructuring-bind (w scales) (tiled blocks row lane 0)
+      (let ((sums (repeat (choose (< row rows) (rounds blocks lane 4) 0) '(0.0 0.0 0.0 0.0)
+                          (lambda (k &rest sums)
+                            (let* ((at (+ (* token blocks) lane (* 4 k))) (scale (fetch 3 at))
+                                   ;; a block is 32 numbers, taken in two halves: so many registers there are
+                                   (alls (repeat 2 '(0.0 0.0 0.0 0.0)
+                                                 (lambda (half &rest alls)
+                                                   (let ((x (mapcar (lambda (word) (* (bytes-as-floats word) (list 1.0 (cl:/ 1.0 65536.0) 1.0 (cl:/ 1.0 65536.0))))
+                                                                    (fetch-four 2 (+ (* 8 at) (* 4 half)) t)))
+                                                         (w (+ w (* 512 (+ (* 2 k) half)))))
+                                                     (loop for all in alls for r from 0
+                                                           collect (loop for word in (fetch-four 0 (+ w (cl:* 128 r)) t) for x in x
+                                                                         do (loop for w in (bytes-as-floats word) for x in x do (setq all (+ all (* w x))))
+                                                                         finally (return all))))))))
+                              (loop for sum in sums for all in alls for s in (fetch-four 1 (+ scales (* 128 k))) collect (+ sum (* all (* s scale)))))))))
+        (loop for sum in sums for r from 0 do (keep (+ i (cl:* 64 r)) sum))))
+    (barrier 256)
+    (let* ((mine (+ row lane)) (to (+ (constant 3) mine)) (out (+ (* token (constant 4)) to)) (from (* 64 lane)))
+      (only-when (< mine rows))
+      ;; thread LANE of the four adds up the four quarters of row LANE
+      (let ((y (flet ((quarter (q) (kept (+ (- i lane) q from)))) (+ (+ (quarter 0) (quarter 1)) (+ (quarter 2) (quarter 3))))))
+        (setq y (when-set (is (both-bits flags 1) 1) y (lambda (y) (+ y (fetch 5 to))))
+              y (when-set (is (both-bits flags 2) 2) y (lambda (y) (+ y (fetch 4 out)))))
+        (store 4 out y)))))
 
 (defun rope-store ()
   "A group a head of a token, the queries' before the keys'."

@@ -29,6 +29,7 @@
 (defvar *d3d-shader* nil "dense.hlsl, compiled once; or the same kernels in another language (dense-kernels.lisp).")
 (defvar *d3d-constants* 0 "Where the kernels have their constants.")
 (defvar *d3d-tokens* 8 "The tokens a column of MATMUL_Q8's groups takes.")
+(defvar *d3d-rows* 16 "The rows a group of MATMUL_Q8 or MATVEC_Q8 takes.")
 
 (defun d3d-source-path () (asdf:system-relative-pathname "illatio" "src/d3d/dense.hlsl"))
 
@@ -36,7 +37,7 @@
   (or *d3d-shader*
       (setf *d3d-shader*
             (let ((lisp (and (eq (kiln-gpu:gpu-language) :lisp) (find-symbol "*DENSE-KERNELS*" "ILLATIO-KERNELS"))))
-              (cond (lisp (setf *d3d-constants* 1 *d3d-tokens* 1) (symbol-value lisp))
+              (cond (lisp (setf *d3d-constants* 1 *d3d-tokens* 1 *d3d-rows* 64) (symbol-value lisp))
                     (t (kiln-gpu:gpu-shader
                         (with-open-file (s (d3d-source-path))
                           (let ((text (make-string (file-length s)))) (subseq text 0 (read-sequence text s)))))))))))
@@ -98,19 +99,20 @@
   (unless (eq (gmat-type g) :q8_0)
     (error "the Direct3D path multiplies Q8_0; ~A is ~A" (gmat-name g) (gmat-type g)))
   (let* ((rb (gmat-row-bytes g)) (rows (gmat-rows g)) (cols (gmat-cols g))
-         (per (max 1 (min rows (floor *d3d-chunk-bytes* rb)))))
+         (per (min rows (* 32 (max 1 (floor *d3d-chunk-bytes* (* 32 rb))))))
+         (blocks (* 4 (ceiling cols 128))))               ; the Lisp kernels' tiles: whole ones of 32 rows by 4 blocks
     (%make-dmat :name (gmat-name g) :rows rows :cols cols
                 :chunks (loop for r0 from 0 below rows by per
                               for n = (min per (- rows r0))
                               for nb = (* n (floor cols 32))
                               collect (let ((raw (kiln-gpu:gpu-storage (d3d-bytes f (+ (gmat-offset g) (* r0 rb))
                                                                                   (* n rb))))
-                                            (qs (kiln-gpu:gpu-storage (* n cols)))
-                                            (d (kiln-gpu:gpu-storage (* 4 nb))))
+                                            (qs (kiln-gpu:gpu-storage (* 32 (ceiling n 32) 32 blocks)))
+                                            (d (kiln-gpu:gpu-storage (* 4 (ceiling n 32) 32 blocks))))
                                         (unless (and raw qs d) (error "no GPU buffer for ~A" (gmat-name g)))
                                         (let ((groups (ceiling nb 64)))
                                           (kiln-gpu:with-gpu-compute (p)
-                                            (run p dm nil "repack_q8" (list raw qs d) (list nb)
+                                            (run p dm nil "repack_q8" (list raw qs d) (list nb (floor cols 32))
                                                  (min groups 32768) (ceiling groups 32768))))
                                         (kiln-gpu:gpu-free raw)
                                         (list qs d r0 n))))))
@@ -224,13 +226,13 @@
     (dolist (c (dmat-chunks dw))
       (destructuring-bind (qs d r0 n) c
         (if (= tokens 1)
-            (let ((groups (ceiling n 16)))
+            (let ((groups (ceiling n *d3d-rows*)))
               (run pass dm st "matvec_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
                    (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0)
                    (min groups 32768) (ceiling groups 32768)))
             (run pass dm st "matmul_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
                  (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0 (dmat-rows dw) tokens)
-                 (ceiling n 16) (ceiling tokens *d3d-tokens*)))))))
+                 (ceiling n *d3d-rows*) (ceiling tokens *d3d-tokens*)))))))
 
 (defun d3d-embed (pass dm st w token offset)
   (let ((dw (dmat-of dm w)))
