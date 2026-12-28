@@ -77,6 +77,11 @@
   :depends-on ("illatio")
   :components ((:module "src" :components ((:file "d3d-dense") (:static-file "d3d/dense.hlsl")))))
 
+(defsystem "illatio/lisp-gpu"
+  :description "illatio/d3d where vessel's kiln-gpu takes its kernels in Lisp: a Kepler card under Modus."
+  :depends-on ("illatio/d3d")
+  :components ((:module "src" :components ((:file "dense-kernels")))))
+
 (defsystem "illatio/train"
   :description "Training: GPT-2's forward, backward and AdamW in f32, ported
                 from llm.c's CPU reference."

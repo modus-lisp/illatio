@@ -32,18 +32,19 @@
 
 (defun d3d-source-path () (asdf:system-relative-pathname "illatio" "src/d3d/dense.hlsl"))
 
+(defun d3d-shader ()
+  (or *d3d-shader*
+      (setf *d3d-shader*
+            (let ((lisp (and (eq (kiln-gpu:gpu-language) :lisp) (find-symbol "*DENSE-KERNELS*" "ILLATIO-KERNELS"))))
+              (cond (lisp (setf *d3d-constants* 1 *d3d-tokens* 1) (symbol-value lisp))
+                    (t (kiln-gpu:gpu-shader
+                        (with-open-file (s (d3d-source-path))
+                          (let ((text (make-string (file-length s)))) (subseq text 0 (read-sequence text s)))))))))))
+
 (defun d3d-kernel (dm name)
   (or (gethash name (dmodel-kernels dm))
       (setf (gethash name (dmodel-kernels dm))
-            (or (kiln-gpu:gpu-compute
-                 (or *d3d-shader*
-                     (setf *d3d-shader*
-                           (kiln-gpu:gpu-shader
-                            (with-open-file (s (d3d-source-path))
-                              (let ((text (make-string (file-length s))))
-                                (subseq text 0 (read-sequence text s)))))))
-                 name)
-                (error "dense.hlsl's ~A did not compile" name)))))
+            (or (kiln-gpu:gpu-compute (d3d-shader) name) (error "the kernel ~A did not compile" name)))))
 
 ;;; --- the file's bytes to the GPU ----------------------------------------------------------------------------------
 
@@ -122,9 +123,9 @@
                                          (layer-wgate l) (layer-wup l) (layer-wdown l)))))
    :key #'gmat-offset))
 
-(defun load-model-d3d (path)
+(defun load-model-d3d (path &key (progress 'identity))
   "The model at PATH run by Direct3D: its metadata, tokenizer and small vectors read as usual, its matrices copied
-   to the GPU."
+   to the GPU.  PROGRESS is called with the part of them that is there, 0 to 1."
   (let ((m (let ((*matrices-in-file* t)) (load-model path :threads 1))))
     (unless (member (model-arch m) '("qwen2" "qwen3" "llama") :test #'equal)
       (error "the Direct3D path runs qwen2, qwen3 and llama models; this is ~A" (model-arch m)))
@@ -133,8 +134,10 @@
                    "add"))
         (d3d-kernel dm k))
       (unwind-protect
-           (dolist (g (model-gmats m))
-             (setf (gethash (gmat-offset g) (dmodel-mats dm)) (upload-dmat dm f g)))
+           (loop with all = (model-gmats m) for g in all
+                 sum (* (gmat-rows g) (gmat-row-bytes g)) into done
+                 do (setf (gethash (gmat-offset g) (dmodel-mats dm)) (upload-dmat dm f g))
+                    (funcall progress (/ done (float (loop for g in all sum (* (gmat-rows g) (gmat-row-bytes g)))))))
         (d3d-close f))
       (flet ((vec (v) (when v
                         (or (gethash v (dmodel-vecs dm))

@@ -196,10 +196,10 @@
      ;; static on modus: a 4B model's cache at 4096 tokens is 1.2 GB, more
      ;; than its copying heap's semispace; FREE-CONTEXT gives it back
      :k-cache (coerce (loop for l across (model-layers model)
-                            collect (f32vec (if (eq (layer-kind l) :full) (* n-ctx kv) 0) :static t))
+                            collect (f32vec (if (and (eq (layer-kind l) :full) (not (model-d3d model))) (* n-ctx kv) 0) :static t))
                       'simple-vector)
      :v-cache (coerce (loop for l across (model-layers model)
-                            collect (f32vec (if (eq (layer-kind l) :full) (* n-ctx kv) 0) :static t))
+                            collect (f32vec (if (and (eq (layer-kind l) :full) (not (model-d3d model))) (* n-ctx kv) 0) :static t))
                       'simple-vector)
      :x (f32vec d) :h (f32vec d) :q (f32vec qd) :k (f32vec kv) :v (f32vec kv)
      :att (f32vec qd) :ffn-a (f32vec f) :ffn-b (f32vec f)
