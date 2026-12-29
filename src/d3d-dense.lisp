@@ -1,4 +1,5 @@
-;;;; d3d-dense.lisp -- a qwen2 / qwen3 / llama model, Q8_0, on Direct3D 11 (src/d3d/dense.hlsl), through vessel's
+;;;; d3d-dense.lisp -- a qwen2 / qwen3 / llama model, Q8_0 (where the kernels are Lisp Q4_0 too, and Q6_K, made Q8_0
+;;;; when it is copied there) on Direct3D 11 (src/d3d/dense.hlsl), through vessel's
 ;;;; kiln-gpu compute passes.
 ;;;
 ;;; Loaded after vessel's gpu.lisp (it needs the KILN-GPU package), so it is a system of its own, illatio/d3d, that
@@ -20,6 +21,7 @@
 
 (defstruct (dmat (:constructor %make-dmat))
   name (rows 0 :type fixnum) (cols 0 :type fixnum)
+  (bits 8)                              ; of a weight on the GPU: 8 or 4
   (chunks '()))                         ; (int8s scales first-row rows) each, in order
 
 (defstruct (dmodel (:constructor %make-dmodel))
@@ -99,22 +101,23 @@
 (defun dmat-uploads (dm f g)
   "What copies GMAT G to the GPU, a chunk of rows at a time or a part of one: functions, each answering its bytes in the file.
    The file's blocks are copied up, then split there (REPACK_Q8) into aligned int8s and float scales."
-  (unless (eq (gmat-type g) :q8_0)
-    (error "the Direct3D path multiplies Q8_0; ~A is ~A" (gmat-name g) (gmat-type g)))
-  (let* ((rb (gmat-row-bytes g)) (rows (gmat-rows g)) (cols (gmat-cols g))
+  (unless (member (gmat-type g) (if (zerop *d3d-narrow*) '(:q8_0) '(:q8_0 :q4_0 :q6_k)))
+    (error "the GPU here multiplies Q8_0~:[ and Q4_0, and makes Q8_0 of Q6_K~;~]; ~A is ~A" (zerop *d3d-narrow*) (gmat-name g) (gmat-type g)))
+  (let* ((bits (if (eq (gmat-type g) :q4_0) 4 8)) (repack (ecase (gmat-type g) (:q8_0 "repack_q8") (:q4_0 "repack_q4") (:q6_k "repack_q6k")))
+         (rb (gmat-row-bytes g)) (rows (gmat-rows g)) (cols (gmat-cols g))
          (per (min rows (* 32 (max 1 (floor *d3d-chunk-bytes* (* 32 rb))))))
          (blocks (* 4 (ceiling cols 128)))                ; the Lisp kernels' tiles: whole ones of 32 rows by 4 blocks
-         (w (%make-dmat :name (gmat-name g) :rows rows :cols cols :chunks nil)))
+         (w (%make-dmat :name (gmat-name g) :rows rows :cols cols :bits bits :chunks nil)))
     (setf (gethash (gmat-offset g) (dmodel-mats dm)) w)
     (labels ((bytes (r0 n) (d3d-bytes f (+ (gmat-offset g) (* r0 rb)) (* n rb)))
              (repack (raw r0 n)
-               (let ((qs (kiln-gpu:gpu-storage (* 32 (ceiling n 32) 32 blocks)))
+               (let ((qs (kiln-gpu:gpu-storage (* 4 bits (ceiling n 32) 32 blocks)))
                      (d (kiln-gpu:gpu-storage (* 4 (ceiling n 32) 32 blocks)))
                      (nb (* n (floor cols 32))))
                  (unless (and raw qs d) (error "no GPU buffer for ~A" (gmat-name g)))
                  (let ((groups (ceiling nb 64)))
                    (kiln-gpu:with-gpu-compute (p)
-                     (run p dm nil "repack_q8" (list raw qs d) (list nb (floor cols 32))
+                     (run p dm nil repack (list raw qs d) (list nb (floor cols 32))
                           (min groups 32768) (ceiling groups 32768))))
                  (kiln-gpu:gpu-free raw)
                  (setf (dmat-chunks w) (append (dmat-chunks w) (list (list qs d r0 n))))))
@@ -148,7 +151,7 @@
       (error "the Direct3D path runs qwen2, qwen3 and llama models; this is ~A" (model-arch m)))
     (d3d-shader)
     (dolist (k (list* "repack_q8" "embed_q8" "rmsnorm" "quantize_q8" "matmul_q8" "matvec_q8" "rope_store" "attention"
-                      "swiglu" "add" (when (plusp *d3d-narrow*) '("narrow_q8"))))
+                      "swiglu" "add" (when (plusp *d3d-narrow*) '("narrow_q8" "repack_q4" "repack_q6k" "embed_q4" "matmul_q4" "matvec_q4" "narrow_q4"))))
       (d3d-kernel dm k))
     (flet ((vec (v) (when v
                       (or (gethash v (dmodel-vecs dm))
@@ -244,15 +247,15 @@
 
 (defun d3d-matmul (pass dm st w y tokens &key bias add)
   "Y = W X for TOKENS tokens' activations D3D-QUANTIZE left, a row of Y each (+ BIAS, + Y's own when ADD)."
-  (let* ((dw (dmat-of dm w)) (b (dvec-of dm bias)) (narrow (<= (dmat-rows dw) *d3d-narrow*)))
+  (let* ((dw (dmat-of dm w)) (b (dvec-of dm bias)) (narrow (<= (dmat-rows dw) *d3d-narrow*)) (q4 (= (dmat-bits dw) 4)))
     (dolist (c (dmat-chunks dw))
       (destructuring-bind (qs d r0 n) c
         (if (and (= tokens 1) (not narrow))
             (let ((groups (ceiling n *d3d-rows*)))
-              (run pass dm st "matvec_q8" (list qs d (dctx-xq st) (dctx-xs st) y b)
+              (run pass dm st (if q4 "matvec_q4" "matvec_q8") (list qs d (dctx-xq st) (dctx-xs st) y b)
                    (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0)
                    (min groups 32768) (ceiling groups 32768)))
-            (run pass dm st (if narrow "narrow_q8" "matmul_q8") (list qs d (dctx-xq st) (dctx-xs st) y b)
+            (run pass dm st (if narrow (if q4 "narrow_q4" "narrow_q8") (if q4 "matmul_q4" "matmul_q8")) (list qs d (dctx-xq st) (dctx-xs st) y b)
                  (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0 (dmat-rows dw) tokens)
                  (ceiling n *d3d-rows*) (ceiling tokens *d3d-tokens*)))))))
 
@@ -260,7 +263,7 @@
   (let ((dw (dmat-of dm w)))
     (destructuring-bind (qs d r0 n) (find-if (lambda (c) (< token (+ (third c) (fourth c)))) (dmat-chunks dw))
       (declare (ignore n))
-      (run pass dm st "embed_q8" (list qs d (dctx-x st)) (list (- token r0) (dmat-cols dw) offset)
+      (run pass dm st (if (= (dmat-bits dw) 4) "embed_q4" "embed_q8") (list qs d (dctx-x st)) (list (- token r0) (dmat-cols dw) offset)
            (ceiling (dmat-cols dw) 64)))))
 
 ;;; --- a pass: a token, or a chunk of a prompt ----------------------------------------------------------------------

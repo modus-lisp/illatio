@@ -34,30 +34,74 @@
 ;;; line of the card's small cache another set of rows has pushed out.  A tile is 32 rows: for every four blocks along
 ;;; them, for each half of a block, for each of a thread's four rows, 16 bytes for each thread.  Of the scales likewise,
 ;;; a thread's four rows' together.  Rows are made up to a multiple of 32, blocks to one of 4.
-(defun tiled (blocks row block half)
-  "Where the 16 bytes HALF of BLOCK in ROW are, and the block's scale: in words.  BLOCKS a row has."
+;;; Q4_0's block is 16 bytes, which are laid as a half of Q8_0's: a tile has one half.
+(defun tiled (blocks row block half &optional (halves 2))
+  "Where the 16 bytes HALF, of HALVES, of BLOCK in ROW are, and the block's scale: in words.  BLOCKS a row has."
   (let* ((fours (shift-right (+ blocks 3) 2)) (tile (* (shift-right row 5) fours)) (four (+ tile (shift-right block 2)))
          (thread (+ (both-bits row 28) (both-bits block 3))))
-    (list (+ (* 1024 four) (* 512 half) (* 128 (both-bits row 3)) (* 4 thread))
+    (list (+ (* (cl:* 512 halves) four) (* 512 half) (* 128 (both-bits row 3)) (* 4 thread))
           (+ (* 128 four) (* 4 thread) (both-bits row 3)))))
 
-(defun repack-q8 ()
-  "The file's blocks of 34 bytes (0) split into bytes (1) and scales (2), a matrix of rows of constant 1 blocks tiled."
-  (let* ((b (+ (* 64 (+ (* 32768 (group 1)) (group))) (thread))) (from (* 34 b)) (blocks (constant 1)))
+(defun file-word (at)
+  "The four bytes of buffer 0 from byte AT."
+  (let ((w (shift-right at 2)) (s (* 8 (both-bits at 3))))
+    (either-bits (shift-right (fetch-whole 0 w) s) (shift-left (shift-left (fetch-whole 0 (+ w 1)) 1) (- 31 s)))))
+
+(defun repacked (function)
+  "A thread a block of 32 numbers, a matrix of constant 0 blocks, constant 1 a row, tiled into bytes (1) and scales (2):
+FUNCTION answers the scale of its block, from the file's (0), and a list of the words of each half."
+  (let* ((b (+ (* 64 (+ (* 32768 (group 1)) (group))) (thread))) (blocks (constant 1)))
     (only-when (< b (constant 0)))
-    (flet ((four-bytes (at)
-             (let ((w (shift-right at 2)) (s (* 8 (both-bits at 3))))
-               (either-bits (shift-right (fetch-whole 0 w) s) (shift-left (shift-left (fetch-whole 0 (+ w 1)) 1) (- 31 s))))))
-      (let* ((scale (from-half (both-bits (four-bytes from) #xFFFF))) (words (loop for j below 8 collect (four-bytes (+ from (cl:+ 2 (cl:* 4 j))))))
-             (row (to-integer (/ (+ (to-float b) 0.5) (to-float blocks)))) (block (- b (* row blocks))))
-        (store 2 (second (tiled blocks row block 0)) scale)
-        (loop for half below 2 do (store 1 (first (tiled blocks row block half)) (subseq words (cl:* 4 half) (cl:+ 4 (cl:* 4 half)))))))))
+    (destructuring-bind (scale halves) (funcall function b)
+      (let* ((row (to-integer (/ (+ (to-float b) 0.5) (to-float blocks)))) (block (- b (* row blocks))) (n (length halves)))
+        (store 2 (second (tiled blocks row block 0 n)) scale)
+        (loop for words in halves for half from 0 do (store 1 (first (tiled blocks row block half n)) words))))))
+
+(defun repack-q8 ()
+  "The file's blocks are 34 bytes: a scale in half precision, 32 bytes."
+  (repacked (lambda (b)
+              (let ((from (* 34 b)))
+                (list (from-half (both-bits (file-word from) #xFFFF))
+                      (loop for half below 2 collect (loop for j below 4 collect (file-word (+ from (cl:+ 2 (cl:* 16 half) (cl:* 4 j)))))))))))
+
+(defun repack-q4 ()
+  "The file's blocks are 18 bytes: a scale in half precision, 16 bytes, each a number from the block's first half and,
+above it, one from its second: 0 to 15 for -8 to 7."
+  (repacked (lambda (b)
+              (let ((from (* 18 b)))
+                (list (from-half (both-bits (file-word from) #xFFFF)) (list (loop for j below 4 collect (file-word (+ from (cl:+ 2 (cl:* 4 j)))))))))))
+
+(defun repack-q6k ()
+  "Q6_K to Q8_0, each block's greatest number 127: K-quants are for the matrices a file has few of (a Q4_0 file's output).
+The file's blocks are 210 bytes for 256 numbers: 128 bytes of low four bits, 64 of high two, 16 scales, a scale of all."
+  (repacked (lambda (b)
+              (let* ((from (* 210 (shift-right b 3))) (part (both-bits b 3)) (far (shift-right (both-bits b 4) 2))
+                     (low (+ from (+ (* 64 far) (* 32 (both-bits part 1))))) (high (+ from (+ 128 (* 32 far))))
+                     (all (from-half (both-bits (file-word (+ from 208)) #xFFFF))) (scales (file-word (+ from (+ 192 (* 2 (both-bits b 7))))))
+                     (x (loop for j below 8
+                              for l = (shift-right (file-word (+ low (cl:* 4 j))) (* 2 (both-bits part 2))) for h = (shift-right (file-word (+ high (cl:* 4 j))) (* 2 part))
+                              for scale = (to-float (signed-byte-of scales (cl:floor j 4)))
+                              append (loop for k below 4 for q = (either-bits (bits-of l (cl:* 8 k) 4) (shift-left (bits-of h (cl:* 8 k) 2) 4))
+                                           collect (* scale (- (to-float q) 32.0)))))
+                     (most (/ (reduce #'max (mapcar #'abs x)) 127.0)) (by (choose (is most 0.0) 0.0 (/ 1.0 most))))
+                (list (* all most) (loop for half below 2 collect (loop for j below 4 collect (bytes-of (subseq x (cl:+ (cl:* 16 half) (cl:* 4 j)) (cl:+ 4 (cl:* 16 half) (cl:* 4 j))) by))))))))
+
+(defun bytes-of (four by)
+  "A word of the FOUR numbers times BY, to the nearest."
+  (reduce #'either-bits (loop for v in four for k from 0 collect (shift-left (both-bits (nearest (* v by)) 255) (cl:* 8 k)))))
 
 (defun embed-q8 ()
   (let* ((i (place 64)) (columns (constant 1)))
     (only-when (< i columns))
     (destructuring-bind (at scale) (tiled (shift-right columns 5) (constant 0) (shift-right i 5) (both-bits (shift-right i 4) 1))
       (store 2 (+ (constant 2) i) (* (to-float (signed-byte-of (fetch-whole 0 (+ at (both-bits (shift-right i 2) 3))) (both-bits i 3))) (fetch 1 scale))))))
+
+(defun embed-q4 ()
+  (let* ((i (place 64)) (columns (constant 1)))
+    (only-when (< i columns))
+    (destructuring-bind (at scale) (tiled (shift-right columns 5) (constant 0) (shift-right i 5) 0 1)
+      (let ((bits (shift-right (fetch-whole 0 (+ at (both-bits (shift-right i 2) 3))) (+ (* 8 (both-bits i 3)) (shift-right (both-bits i 16) 2)))))
+        (store 2 (+ (constant 2) i) (* (- (to-float (both-bits bits 15)) 8.0) (fetch 1 scale)))))))
 
 (defun rmsnorm ()
   (let* ((i (thread)) (n (constant 0)) (from (+ (constant 3) (* (group) n))) (rounds (rounds n i 256)))
@@ -70,9 +114,7 @@
   (let ((b (place 64)))
     (only-when (< b (constant 0)))
     (let* ((x (fetch 0 (+ (constant 1) (* 32 b)) 32)) (d (/ (reduce #'max (mapcar #'abs x)) 127.0)) (by (choose (is d 0.0) 0.0 (/ 1.0 d)))
-           (words (loop for rest on x by #'cddddr
-                        collect (reduce #'either-bits (loop for v in rest for k below 4
-                                                            collect (shift-left (both-bits (nearest (* v by)) 255) (cl:* 8 k)))))))
+           (words (loop for rest on x by #'cddddr collect (bytes-of (subseq rest 0 4) by))))
       (store 2 b (from-half (to-half d)))
       (store 1 (* 8 b) words))))
 
@@ -84,26 +126,56 @@
     (flet ((one (w mask off) (- (as-float (either-bits (both-bits w mask) #x4B000000)) (cl:+ 8388608.0 off))))
       (list (one word #xFF 128.0) (one word #xFF00 32768.0) (one high #xFF 128.0) (one high #xFF00 32768.0)))))
 
-(defun product-q8 (rows-a-group parts)
+(defun bytes-as-factors (word &optional (by 1.0))
+  "BYTES-AS-FLOATS of WORD times BY, with what it and the bytes they are multiplied with are too big by taken off."
+  (mapcar (lambda (x f) (* x (cl:* f by))) (bytes-as-floats word) (list 1.0 (cl:/ 1.0 65536.0) 1.0 (cl:/ 1.0 65536.0))))
+
+(defun nibbles-as-floats (word above)
+  "The four numbers of Q4_0 in the lower halves of WORD's bytes, or in the upper halves when ABOVE, and those 16 times too
+big; the second and the fourth 256 times too big, as BYTES-AS-FLOATS has them."
+  (let ((high (shift-right word 16)) (n (if above 16 1)))
+    (flet ((one (w n) (- (as-float (either-bits (both-bits w (cl:* 15 n)) #x4B000000)) (cl:+ 8388608.0 (cl:* 8.0 n)))))
+      (list (one word n) (one word (cl:* 256 n)) (one high n) (one high (cl:* 256 n))))))
+
+(defun block-by-block-q8 (x w)
+  "The products of the 32 bytes from word X of buffer 2 and those of four rows' blocks, their first halves 128 words
+apart from W of buffer 0, the second halves 512 on.  In two halves: so many registers there are."
+  (repeat 2 '(0.0 0.0 0.0 0.0)
+          (lambda (half &rest alls)
+            (let ((x (mapcar #'bytes-as-factors (fetch-four 2 (+ x (* 4 half)) t))) (w (+ w (* 512 half))))
+              (loop for all in alls for r from 0
+                    collect (loop for word in (fetch-four 0 (+ w (cl:* 128 r)) t) for x in x
+                                  do (loop for w in (bytes-as-floats word) for x in x do (setq all (+ all (* w x))))
+                                  finally (return all)))))))
+
+(defparameter *whole-blocks* nil "Multiply Q4_0's blocks whole: 68 registers, more than a Kepler card has.")
+
+(defun block-by-block-q4 (x w)
+  "The same for blocks of Q4_0, whose 16 bytes have a number of each half: read twice, or taken whole."
+  (flet ((rows (x alls numbers)
+           "ALLS and the products of X, a list of factors for each of a row's four words, and of the NUMBERS in those words."
+           (loop for all in alls for r from 0
+                 collect (loop for word in (fetch-four 0 (+ w (cl:* 128 r)) t) for x in x
+                               do (loop for w in (funcall numbers word) for x in x do (setq all (+ all (* w x))))
+                               finally (return all)))))
+    (if *whole-blocks*
+        (rows (mapcar (lambda (low high) (append (bytes-as-factors low) (bytes-as-factors high (cl:/ 1.0 16.0)))) (fetch-four 2 x t) (fetch-four 2 (+ x 4) t))
+              '(0.0 0.0 0.0 0.0) (lambda (word) (append (nibbles-as-floats word nil) (nibbles-as-floats word t))))
+        (repeat 2 '(0.0 0.0 0.0 0.0)
+                (lambda (half &rest alls)
+                  (rows (mapcar #'bytes-as-factors (fetch-four 2 (+ x (* 4 half)) t)) alls (lambda (word) (nibbles-as-floats (shift-right word (* 4 half)) nil))))))))
+
+(defun product (rows-a-group parts halves)
   "ROWS-A-GROUP (32 or 64) rows a group, a token a column of groups.  A thread has four rows, and of their blocks one of
 every four times PARTS (a power of two): most of the time a thread waits for memory, and a matrix of few rows has work
-for the threads the card holds only when a row is many threads'."
+for the threads the card holds only when a row is many threads'.  HALVES of 16 bytes a block has: 2 is Q8_0, 1 Q4_0."
   (let* ((i (thread)) (threads (cl:* rows-a-group parts)) (lane (both-bits i 3)) (token (group 1)) (rows (constant 0)) (blocks (constant 1)) (flags (constant 2))
          (own (both-bits i (cl:- rows-a-group 4))) (part (shift-right i (cl:1- (integer-length rows-a-group)))) (row (+ (* rows-a-group (group)) own)) (first (+ (* 4 part) lane)))
-    (destructuring-bind (w scales) (tiled blocks row lane 0)
+    (destructuring-bind (w scales) (tiled blocks row lane 0 halves)
       (let ((sums (repeat (choose (< row rows) (rounds blocks first (cl:* 4 parts)) 0) '(0.0 0.0 0.0 0.0)
                           (lambda (k &rest sums)
                             (let* ((at (+ (* token blocks) first (* (cl:* 4 parts) k))) (scale (fetch 3 at)) (k (+ part (* parts k)))
-                                   ;; a block is 32 numbers, taken in two halves: so many registers there are
-                                   (alls (repeat 2 '(0.0 0.0 0.0 0.0)
-                                                 (lambda (half &rest alls)
-                                                   (let ((x (mapcar (lambda (word) (* (bytes-as-floats word) (list 1.0 (cl:/ 1.0 65536.0) 1.0 (cl:/ 1.0 65536.0))))
-                                                                    (fetch-four 2 (+ (* 8 at) (* 4 half)) t)))
-                                                         (w (+ w (* 512 (+ (* 2 k) half)))))
-                                                     (loop for all in alls for r from 0
-                                                           collect (loop for word in (fetch-four 0 (+ w (cl:* 128 r)) t) for x in x
-                                                                         do (loop for w in (bytes-as-floats word) for x in x do (setq all (+ all (* w x))))
-                                                                         finally (return all))))))))
+                                   (alls (if (cl:= halves 2) (block-by-block-q8 (* 8 at) (+ w (* 1024 k))) (block-by-block-q4 (* 8 at) (+ w (* 512 k))))))
                               (loop for sum in sums for all in alls for s in (fetch-four 1 (+ scales (* 128 k))) collect (+ sum (* all (* s scale)))))))))
         (loop for sum in sums for r from 0 do (keep (+ i (cl:* threads r)) sum))))
     (barrier (cl:* 4 threads))
@@ -115,8 +187,10 @@ for the threads the card holds only when a row is many threads'."
         (setq y (when-set (is (both-bits flags 1) 1) y (lambda (y) (+ y (fetch 5 to))))
               y (when-set (is (both-bits flags 2) 2) y (lambda (y) (+ y (fetch 4 out)))))
         (store 4 out y)))))
-(defun tall-product-q8 () (product-q8 64 1))
-(defun narrow-product-q8 () (product-q8 64 4))      ; 3 times as fast for 896 rows of 4864, 1.2 times slower for 4864 of 896
+(defun tall-product-q8 () (product 64 1 2))
+(defun tall-product-q4 () (product 64 1 1))
+(defun narrow-product-q4 () (product 64 4 1))
+(defun narrow-product-q8 () (product 64 4 2))      ; 3 times as fast for 896 rows of 4864, 1.2 times slower for 4864 of 896
 
 (defun rope-store ()
   "A group a head of a token, the queries' before the keys'."
@@ -177,6 +251,8 @@ for the threads the card holds only when a row is many threads'."
     (store 0 i (+ (fetch 0 i) (fetch 1 i)))))
 
 (defparameter *dense-kernels*
-  '(("repack_q8" (64 1 1) . repack-q8) ("embed_q8" (64 1 1) . embed-q8) ("rmsnorm" (256 1 1) . rmsnorm) ("quantize_q8" (64 1 1) . quantize-q8)
+  '(("repack_q8" (64 1 1) . repack-q8) ("repack_q4" (64 1 1) . repack-q4) ("repack_q6k" (64 1 1) . repack-q6k) ("embed_q4" (64 1 1) . embed-q4)
+    ("matmul_q4" (64 1 1) . tall-product-q4) ("matvec_q4" (64 1 1) . tall-product-q4) ("narrow_q4" (256 1 1) . narrow-product-q4)
+     ("embed_q8" (64 1 1) . embed-q8) ("rmsnorm" (256 1 1) . rmsnorm) ("quantize_q8" (64 1 1) . quantize-q8)
     ("matmul_q8" (64 1 1) . tall-product-q8) ("matvec_q8" (64 1 1) . tall-product-q8) ("narrow_q8" (256 1 1) . narrow-product-q8) ("rope_store" (64 1 1) . rope-store) ("attention" (256 1 1) . attention)
     ("swiglu" (64 1 1) . swiglu) ("add" (64 1 1) . add)))
