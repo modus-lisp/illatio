@@ -33,7 +33,7 @@
 (defvar *d3d-constants* 0 "Where the kernels have their constants.")
 (defvar *d3d-tokens* 8 "The tokens a column of MATMUL_Q8's groups takes.")
 (defvar *d3d-rows* 16 "The rows a group of MATMUL_Q8 or MATVEC_Q8 takes.")
-(defvar *d3d-tiles* nil "Are many tokens multiplied by TOKENS_Q8 and TOKENS_Q4, 16 of them a group?  Where the card can.")
+(defvar *d3d-tiles* nil "Are many tokens multiplied by TOKENS_Q8 and TOKENS_Q4, 8 of them a group?  Where the card can.")
 (defparameter *d3d-batch* 32 "Tokens a pass takes at most in a prefill (each buffer is sized for this many).")
 (defvar *d3d-narrow* 0 "Up to so many rows NARROW_Q8 multiplies a matrix instead, for one token or many.")
 
@@ -262,7 +262,7 @@
         (if (and *d3d-tiles* (> tokens 1))
             (run pass dm st (if q4 "tokens_q4" "tokens_q8") (list qs d (dctx-xq st) (dctx-xs st) y b)
                  (list n (floor (dmat-cols dw) 32) (logior (if b 1 0) (if add 2 0)) r0 (dmat-rows dw) tokens)
-                 (ceiling tokens 16) (ceiling n 32))
+                 (ceiling tokens 8) (ceiling n 32))
         (if (and (= tokens 1) (not narrow))
             (let ((groups (ceiling n *d3d-rows*)))
               (run pass dm st (if q4 "matvec_q4" "matvec_q8") (list qs d (dctx-xq st) (dctx-xs st) y b)

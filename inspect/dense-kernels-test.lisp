@@ -67,7 +67,7 @@
                   (y (floats (* tokens length))) (bias (floats length)))
              (fill w8 -127 :end 32) (fill v -127 :end 32) (fill w4 0 :end 32)       ; the greatest sum there is
              (flet ((product (flags name &aux (x (tokens-tiled tokens blocks v dv)) (four (search "q4" name)) (card (if four (tiled-q4 rows blocks w4 dw) (tiled rows blocks w8 dw))) (w (if four (map 'vector (lambda (q) (- q 8)) w4) w8)))
-                      (one name (list (ceiling tokens 16) (ceiling rows 32) 1) (list rows blocks flags first length tokens) (append card x (list y bias))
+                      (one name (list (ceiling tokens 8) (ceiling rows 32) 1) (list rows blocks flags first length tokens) (append card x (list y bias))
                            (append card x (list
                                  (let ((o (copy-seq y)))
                                    (dotimes (j tokens o)

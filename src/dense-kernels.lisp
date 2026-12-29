@@ -193,8 +193,9 @@ for the threads the card holds only when a row is many threads'.  HALVES of 16 b
 (defun narrow-product-q8 () (product 64 4 2))      ; 3 times as fast for 896 rows of 4864, 1.2 times slower for 4864 of 896
 
 ;;; Many tokens at a time, for a card that adds up the products of four pairs of bytes in one instruction.  A group is
-;;; 32 rows and 16 tokens: four times 32 threads, each 32 with four of the tokens, a thread four rows and every fourth
-;;; block of theirs.  So a matrix is read from memory once for 16 tokens, and once from the small cache for four.  The
+;;; 32 rows and 8 tokens: four times 32 threads, each 32 with two of the tokens, a thread four rows and every fourth
+;;; block of theirs.  With more tokens a thread it needs more registers, and fewer threads are there to wait for memory
+;;; beside each other: an RTX 4060 does 7.2 million million products a second so, 6.2 with four tokens a thread.  The
 ;;; tokens' numbers lie so that what the 32 threads read of a token at once is 128 bytes in a row (TOKENS-TILED).
 (defun tokens-tiled (blocks token block)
   "Where BLOCK of TOKEN's activations starts, and its scale: in words.  BLOCKS a token has."
@@ -213,7 +214,7 @@ for the threads the card holds only when a row is many threads'.  HALVES of 16 b
 
 (defconstant +float-of-sum+ #x4B400000 "Added to a whole number, up to 2^22 either way, it makes the bits of a float that much more than 1.5 * 2^23.")
 
-(defun product-of-tokens (halves &optional (each 4) (sets 4))
+(defun product-of-tokens (halves &optional (each 2) (sets 4))
   "W X for the tokens QUANTIZE-TOKENS left; constants as PRODUCT has them, and the sixth, how many tokens.  Groups go
 along the tokens first: those that want the same of the matrix are about at the same time.  A thread has EACH tokens,
 SETS times 32 threads are a group: both powers of two, and EACH times SETS 32 at most."
