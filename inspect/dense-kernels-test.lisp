@@ -7,11 +7,12 @@
 
 (unless (find-package :kiln-shader)
   (let ((vessel (or #+sbcl (sb-ext:posix-getenv "VESSEL") "../vessel/")))
-    (dolist (f '("src/pc-kepler-asm" "src/shader" "src/pc-kepler-shader" "test/kernel-machine" "test/kernel-cases")) (load (format nil "~A~A.lisp" vessel f)))
+    (dolist (f '("src/pc-kepler-asm" "src/pc-nv-asm" "src/shader" "src/pc-kepler-shader" "test/kernel-machine" "test/nv-machine" "test/kernel-cases")) (load (format nil "~A~A.lisp" vessel f)))
     (load "src/dense-kernels.lisp"))
   (defvar *alone* t))
 
-(defun dense-kernel-cases ()
+(defun dense-kernel-cases (&optional byte-products)
+  "The cases; BYTE-PRODUCTS: those of the kernels for a card that has that instruction."
   (let ((seed 12345))
     (labels ((next () (setq seed (mod (+ (* seed 1103515245) 12345) (ash 1 31))) (ash seed -8))
              (x () (/ (- (mod (next) 2001) 1000) 250.0))
@@ -41,8 +42,44 @@
                      (let ((from (+ (* row blocks) b)) (at (+ (* 128 (+ (* (floor row 32) fours) (floor b 4))) (* 4 (+ (* 4 (floor (mod row 32) 4)) (mod b 4))))))
                        (setf (aref s (+ at (mod row 4))) (aref d from))
                        (dotimes (k 4) (setf (aref w (+ (* 4 (- at (mod at 128))) (* 128 (mod row 4)) (mod at 128) k)) (aref words (+ (* 4 from) k)))))))))
+             ;; activations as TOKENS-TILED has them
+             (tokens-tiled (tokens blocks q d)
+               (let* ((fours (ceiling blocks 4)) (tiles (ceiling tokens 32)) (w (make-array (* tiles fours 1024) :initial-element 0)) (s (zeros (* tiles fours 128))))
+                 (dotimes (token tokens (list w s))
+                   (dotimes (b blocks)
+                     (let* ((from (+ (* token blocks) b)) (four (+ (* (floor token 32) fours) (floor b 4))) (at (+ (* 4 (mod token 32)) (mod b 4))))
+                       (setf (aref s (+ (* 128 four) at)) (aref d from))
+                       (replace w (packed (subseq q (* 32 from) (* 32 (+ from 1)))) :start1 (+ (* 1024 four) (* 8 at))))))))
              (kernel (name) (let ((k (or (cdr (assoc name illatio-kernels:*dense-kernels* :test #'equal)) (error "no ~A" name)))) (list (cdr k) (car k))))
              (one (name groups constants buffers wanted) (append (list name) (kernel name) (list groups constants buffers wanted))))
+      (when byte-products
+        (return-from dense-kernel-cases
+          (list
+           (let* ((blocks 5) (tokens 35) (n (* tokens blocks)) (v (floats (* 32 n))) (q (make-array (* 32 n))) (d (make-array n)))
+             (dotimes (b n)
+               (let* ((most (loop for i below 32 maximize (abs (aref v (+ (* 32 b) i))))) (s (/ most 127.0)) (by (/ 1.0 s)))
+                 (setf (aref d b) (half s))
+                 (dotimes (i 32) (setf (aref q (+ (* 32 b) i)) (round (* by (aref v (+ (* 32 b) i))))))))
+             (let ((end (tokens-tiled tokens blocks q d)))
+               (one "tokens_quantize" (list 1 tokens 1) (list blocks) (list v (words (length (first end))) (zeros (length (second end)))) (cons v end))))
+           (let* ((rows 70) (blocks 5) (columns (* 32 blocks)) (first 3) (length 75) (tokens 35) (w8 (bytes (* rows columns))) (dw (map 'vector (lambda (d) (* 0.0001 d)) (floats (* rows blocks))))
+                  (v (bytes (* tokens columns))) (dv (floats (* tokens blocks))) (w4 (many (* rows columns) (lambda () (mod (next) 16))))
+                  (y (floats (* tokens length))) (bias (floats length)))
+             (fill w8 -127 :end 32) (fill v -127 :end 32) (fill w4 0 :end 32)       ; the greatest sum there is
+             (flet ((product (flags name &aux (x (tokens-tiled tokens blocks v dv)) (four (search "q4" name)) (card (if four (tiled-q4 rows blocks w4 dw) (tiled rows blocks w8 dw))) (w (if four (map 'vector (lambda (q) (- q 8)) w4) w8)))
+                      (one name (list (ceiling tokens 16) (ceiling rows 32) 1) (list rows blocks flags first length tokens) (append card x (list y bias))
+                           (append card x (list
+                                 (let ((o (copy-seq y)))
+                                   (dotimes (j tokens o)
+                                     (dotimes (r rows)
+                                       (let ((to (+ (* j length) first r)))
+                                         (setf (aref o to)
+                                               (+ (sum blocks (lambda (b) (* (loop for i below 32 sum (* (aref w (+ (* r columns) (* 32 b) i)) (aref v (+ (* j columns) (* 32 b) i))))
+                                                                             (* (aref dw (+ (* r blocks) b)) (aref dv (+ (* j blocks) b)))))
+                                                       0d0)
+                                                  (if (logbitp 0 flags) (aref bias (+ first r)) 0.0) (if (logbitp 1 flags) (aref o to) 0.0)))))))
+                                 bias)))))
+               (list :several (product 0 "tokens_q8") (product 3 "tokens_q8") (product 0 "tokens_q4") (product 3 "tokens_q4")))))))
       (list
        (let* ((blocks 5) (rows 37) (n (* rows blocks)) (scales (many n (lambda () (+ 0.5 (abs (x)))))) (q (bytes (* 32 n)))
               (file (packed (coerce (loop for b below n for h = (kiln-shader::half-bits (aref scales b))
@@ -143,10 +180,12 @@
                (one "swiglu" '(2 1 1) (list n) (list a b) (list (made 110 (lambda (i) (let ((x (aref a i))) (if (< i n) (* (/ x (+ 1.0 (exp (- x)))) (aref b i)) x)))) b))
                (one "add" '(2 1 1) (list n) (list a b) (list (made 110 (lambda (i) (+ (aref a i) (if (< i n) (aref b i) 0.0)))) b))))))))
 
-(defun dense-kernel-check ()
-  (kernel-check (loop for c in (dense-kernel-cases) append (if (eq (car c) :several) (cdr c) (list c)))))
+(defun dense-kernel-check (&optional byte-products)
+  (kernel-check (loop for c in (dense-kernel-cases byte-products) append (if (eq (car c) :several) (cdr c) (list c)))))
 
 (when (boundp '*alone*)
-  (let ((bad (dense-kernel-check)))
+  (let ((bad (+ (dense-kernel-check)
+                ;; and from their words, as a card from Turing on runs them
+                (progv '(*nv-words* *nvs-registers* *nvs-reach*) (list t 128 (ash 1 23)) (dense-kernel-check t)))))
     (format t "~:[~D WRONG~;ok~]~%" (zerop bad) bad)
     #+sbcl (sb-ext:exit :code (min bad 1))))

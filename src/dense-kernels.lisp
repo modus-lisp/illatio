@@ -192,6 +192,68 @@ for the threads the card holds only when a row is many threads'.  HALVES of 16 b
 (defun narrow-product-q4 () (product 64 4 1))
 (defun narrow-product-q8 () (product 64 4 2))      ; 3 times as fast for 896 rows of 4864, 1.2 times slower for 4864 of 896
 
+;;; Many tokens at a time, for a card that adds up the products of four pairs of bytes in one instruction.  A group is
+;;; 32 rows and 16 tokens: four times 32 threads, each 32 with four of the tokens, a thread four rows and every fourth
+;;; block of theirs.  So a matrix is read from memory once for 16 tokens, and once from the small cache for four.  The
+;;; tokens' numbers lie so that what the 32 threads read of a token at once is 128 bytes in a row (TOKENS-TILED).
+(defun tokens-tiled (blocks token block)
+  "Where BLOCK of TOKEN's activations starts, and its scale: in words.  BLOCKS a token has."
+  (let ((four (+ (* (shift-right token 5) (shift-right (+ blocks 3) 2)) (shift-right block 2))) (among (both-bits token 31)) (block (both-bits block 3)))
+    (list (+ (* 1024 four) (+ (* 32 among) (* 8 block))) (+ (* 128 four) (+ (* 4 among) block)))))
+
+(defun quantize-tokens ()
+  "QUANTIZE-Q8 for TOKENS-TILED: a token a column of groups, constant 0 blocks each."
+  (let ((block (place 64)) (token (group 1)) (blocks (constant 0)))
+    (only-when (< block blocks))
+    (let* ((x (fetch 0 (* 32 (+ (* token blocks) block)) 32)) (d (/ (reduce #'max (mapcar #'abs x)) 127.0)) (by (choose (is d 0.0) 0.0 (/ 1.0 d)))
+           (words (loop for rest on x by #'cddddr collect (bytes-of (subseq rest 0 4) by))))
+      (destructuring-bind (at scale) (tokens-tiled blocks token block)
+        (store 2 scale (from-half (to-half d)))
+        (store 1 at words)))))
+
+(defconstant +float-of-sum+ #x4B400000 "Added to a whole number, up to 2^22 either way, it makes the bits of a float that much more than 1.5 * 2^23.")
+
+(defun product-of-tokens (halves &optional (each 4) (sets 4))
+  "W X for the tokens QUANTIZE-TOKENS left; constants as PRODUCT has them, and the sixth, how many tokens.  Groups go
+along the tokens first: those that want the same of the matrix are about at the same time.  A thread has EACH tokens,
+SETS times 32 threads are a group: both powers of two, and EACH times SETS 32 at most."
+  (as-written)
+  (let* ((threads (cl:* 32 sets)) (across (cl:* each sets)) (i (thread)) (lane (both-bits i 3)) (own (both-bits i 28)) (set (shift-right i 5))
+         (rows (constant 0)) (blocks (constant 1)) (flags (constant 2)) (row (+ (* 32 (group 1)) own)) (token (+ (* across (group)) (* each set))))
+    (destructuring-bind (w scales) (tiled blocks row lane 0 halves)
+      (destructuring-bind (x factors) (tokens-tiled blocks token lane)
+        (let ((sums (repeat (rounds blocks lane 4) (loop repeat (cl:* 4 each) collect 0.0)
+                            (lambda (k &rest sums)
+                              (let* ((w (+ w (* (cl:* 512 halves) k))) (x (+ x (* 1024 k))) (factors (+ factors (* 128 k)))
+                                     (matrix (loop for r below 4 collect (loop for half below halves append (fetch-four 0 (+ w (cl:+ (cl:* 512 half) (cl:* 128 r))) t))))
+                                     (ds (fetch-four 1 (+ scales (* 128 k))))
+                                     (xs (loop for token below each collect (append (fetch-four 2 (+ x (cl:* 32 token)) t) (fetch-four 2 (+ x (cl:+ 4 (cl:* 32 token))) t))))
+                                     (d (loop for token below each collect (fetch 3 (+ factors (cl:* 4 token))))))
+                                ;; a number of four bits less 8, in the upper half of a byte: 16 times as much, and signed
+                                (when (cl:= halves 1)
+                                  (setq matrix (loop for words in matrix for v = (mapcar (lambda (v) (differing-bits v #x88888888)) words)
+                                                     collect (append (mapcar (lambda (v) (both-bits (shift-left v 4) #xF0F0F0F0)) v) (mapcar (lambda (v) (both-bits v #xF0F0F0F0)) v)))))
+                                (loop for x in xs for d in d
+                                      append (let ((alls (list +float-of-sum+ +float-of-sum+ +float-of-sum+ +float-of-sum+)))
+                                               (loop for b in x for j from 0 do (setq alls (loop for all in alls for words in matrix collect (byte-products (nth j words) b all))))
+                                               (loop for all in alls for dw in ds collect (+ (pop sums) (* (- (as-float all) 12582912.0) (* d dw)))))))))))
+          (loop for sum in sums for k from 0 do (keep (+ i (cl:* threads k)) sum)))))
+    (barrier (cl:* 4 each threads))
+    ;; and EACH sums a thread: of a row four threads have a part
+    (let* ((all (* each i)) (among (shift-right all 5)) (token (+ (* across (group)) among)) (out (+ (constant 3) (* token (constant 4))))
+           (from (+ (* 32 (shift-right among (cl:1- (integer-length each)))) (* (cl:* 4 threads) (both-bits among (cl:1- each))))))
+      (only-when (< token (constant 5)))
+      (loop for e below each
+            do (let* ((r (+ (both-bits all 31) e)) (row (+ (* 32 (group 1)) r)) (there (< row rows)) (to (+ out (choose there row 0)))
+                      (at (+ from (+ (both-bits r 28) (* threads (both-bits r 3)))))
+                      (y (+ (+ (kept at) (kept (+ at 1))) (+ (kept (+ at 2)) (kept (+ at 3))))))
+                 (when (cl:= halves 1) (setq y (* y 0.0625)))
+                 (setq y (when-set (is (both-bits flags 1) 1) y (lambda (y) (+ y (fetch 5 (+ (constant 3) (choose there row 0))))))
+                       y (when-set (is (both-bits flags 2) 2) y (lambda (y) (+ y (fetch 4 to)))))
+                 (store 4 to y there))))))
+(defun product-of-tokens-q8 () (product-of-tokens 2))
+(defun product-of-tokens-q4 () (product-of-tokens 1))
+
 (defun rope-store ()
   "A group a head of a token, the queries' before the keys'."
   (let* ((n (constant 0)) (half (shift-right n 1)) (h (group)) (heads (constant 1)) (token (group 1)) (at (* (+ (constant 3) token) (* (constant 2) n)))
@@ -255,4 +317,5 @@ for the threads the card holds only when a row is many threads'.  HALVES of 16 b
     ("matmul_q4" (64 1 1) . tall-product-q4) ("matvec_q4" (64 1 1) . tall-product-q4) ("narrow_q4" (256 1 1) . narrow-product-q4)
      ("embed_q8" (64 1 1) . embed-q8) ("rmsnorm" (256 1 1) . rmsnorm) ("quantize_q8" (64 1 1) . quantize-q8)
     ("matmul_q8" (64 1 1) . tall-product-q8) ("matvec_q8" (64 1 1) . tall-product-q8) ("narrow_q8" (256 1 1) . narrow-product-q8) ("rope_store" (64 1 1) . rope-store) ("attention" (256 1 1) . attention)
+    ("tokens_quantize" (64 1 1) . quantize-tokens) ("tokens_q4" (128 1 1) . product-of-tokens-q4) ("tokens_q8" (128 1 1) . product-of-tokens-q8)       ; a card with BYTE-PRODUCTS
     ("swiglu" (64 1 1) . swiglu) ("add" (64 1 1) . add)))
